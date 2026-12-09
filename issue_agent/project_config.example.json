@@ -1,0 +1,5 @@
+{
+  "github_repo": "likyoo/open-cd",
+  "source_root": "../../open-cd",
+  "verification_python": "/absolute/path/to/isolated/opencd/bin/python"
+}

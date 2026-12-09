@@ -1,0 +1,223 @@
+from .experience import advice
+"""Bind a published model-free selector to Open-CD's training dataset."""
+
+import ast
+import hashlib
+import json
+import re
+from pathlib import Path, PurePosixPath
+from urllib.parse import quote
+
+import requests
+
+from .discovery import write_json
+
+
+class SelectorBindingUnavailable(ValueError):
+    pass
+
+
+def is_data_selector(plan: dict) -> bool:
+    text=' '.join(str(plan.get(k,'')) for k in ('mechanism','adapter'))
+    return bool(re.search(r'data[ -]?(selection|prun)|coreset|training[ -]?(subset|sample).*select',text,re.I))
+
+
+def registry_binding(spec: dict, sources: dict) -> dict | None:
+    datasets=ast.parse(sources.get('datasets/__init__.py',''))
+    matches=[(node.module,alias.name) for node in datasets.body if isinstance(node,ast.ImportFrom) and node.level==1
+             for alias in node.names if re.sub(r'[^a-z0-9]','',alias.name.lower())=='levircddataset']
+    if len(matches)!=1 or spec.get('registry_path') not in sources:
+        return None
+    module_path,symbol=matches[0]
+    result=dict(spec,dataset_path='datasets/'+module_path.replace('.','/')+'.py',dataset_class=symbol)
+    tree=ast.parse(sources[spec['registry_path']])
+    for table in ast.walk(tree):
+        if not isinstance(table,ast.Dict):
+            continue
+        for key,value in zip(table.keys,table.values):
+            if not isinstance(key,ast.Constant) or key.value!=spec.get('key') or not isinstance(value,ast.Dict):
+                continue
+            for k,factory in zip(value.keys,value.values):
+                if isinstance(k,ast.Constant) and k.value=='factory' and isinstance(factory,ast.Lambda) and isinstance(factory.body,ast.Call) and isinstance(factory.body.func,ast.Name):
+                    result['class_name']=factory.body.func.id
+                    result['kwargs']={kw.arg:ast.literal_eval(kw.value) for kw in factory.body.keywords if kw.arg}
+                    imports=ast.parse(sources[spec['registry_path']])
+                    paths=[str(PurePosixPath(spec['registry_path']).parent/(node.module.replace('.','/')+'.py'))
+                           for node in imports.body if isinstance(node,ast.ImportFrom) and node.level==1 and node.module
+                           and any(alias.name==result['class_name'] for alias in node.names)]
+                    if len(paths)!=1:
+                        return None
+                    result['class_path']=paths[0]
+                    return result
+    return None
+
+
+def binding(plan: dict, sources: dict, memory: str = '') -> dict | None:
+    from litellm import completion
+    from minisweagent.config import get_config_from_spec
+    from minisweagent.models import get_model_name
+    from .repository import fetch_source
+    # Resolve the target dataset implementation before asking whether its interface is supported.
+    if is_data_selector(plan):
+        for path in ['datasets/__init__.py']:
+            if path not in sources:
+                sources[path]=fetch_source(f"https://raw.githubusercontent.com/{plan['repo']}/{plan['commit']}/{quote(path)}",timeout=30).content.decode('utf-8-sig')
+        tree=ast.parse(sources['datasets/__init__.py'])
+        for node in tree.body:
+            if isinstance(node,ast.ImportFrom) and node.level==1 and node.module and any(re.sub(r'[^a-z0-9]','',a.name.lower())=='levircddataset' for a in node.names):
+                path='datasets/'+node.module.replace('.','/')+'.py'
+                if path not in sources:
+                    sources[path]=fetch_source(f"https://raw.githubusercontent.com/{plan['repo']}/{plan['commit']}/{quote(path)}",timeout=30).content.decode('utf-8-sig')
+    registries = {name: text for name,text in sources.items() if "lambda" in text and "select" in plan["mechanism"].lower()}
+    if not registries:
+        return None
+    # A unique exact target-dataset preset already cited by source study needs no second model guess.
+    referenced=[]
+    for registry_path,text in registries.items():
+        for table in ast.walk(ast.parse(text)):
+            if isinstance(table,ast.Dict):
+                for key,value in zip(table.keys,table.values):
+                    if (isinstance(key,ast.Constant) and isinstance(key.value,str) and isinstance(value,ast.Dict)
+                        and key.value in plan.get('adapter','') and 'levir' in key.value.lower()):
+                        exact=registry_binding({'registry_path':registry_path,'key':key.value},sources)
+                        if exact:
+                            referenced.append(exact)
+    if len(referenced)==1:
+        return referenced[0]
+    prompt = """Can this paper's principal contribution be integrated by calling an author class's select(dataset)
+for paired LEVIR images? Only use this template if the original author registry contains its exact public constructor
+as a lambda returning the class with literal preset keywords. Dataset class must provide .samples with sorted paths
+and accept root,split. Reply JSON supported boolean. If true give registry_path, key (the exact paper variant),
+class_path, dataset_path and dataset_class. Choose the published LEVIR preset, not a baseline. Give bare paths. No code."""
+    cfg = get_config_from_spec("mini.yaml").get("model", {})
+    data = {"paper":plan["paper"], "mechanism":plan["mechanism"],"registries":registries,"dataset_sources":{p:t for p,t in sources.items() if p.startswith('datasets/')},"files_read":list(sources)}
+    prompt += memory
+    reply = completion(model=get_model_name(config=cfg),messages=[{"role":"system","content":prompt},
+                       {"role":"user","content":json.dumps(data)}],**(cfg.get("model_kwargs",{}) |
+                       {"temperature":0,"timeout":120,"response_format":{"type":"json_object"}}))
+    spec = json.loads(reply.choices[0].message.content)
+    if spec.get("supported") is not True:
+        return None
+    return registry_binding(spec,sources)
+
+
+def modules(spec: dict, plan: dict, sources: dict) -> dict:
+    result = {}
+    def visit(path: str):
+        if not re.fullmatch(r"(?:[a-zA-Z_]\w*/)*[a-zA-Z_]\w*\.py",path):
+            raise ValueError("Invalid author module path")
+        name = PurePosixPath(path).name
+        if path not in sources:
+            reply=requests.get(f"https://raw.githubusercontent.com/{plan['repo']}/{plan['commit']}/{quote(path)}",timeout=30)
+            reply.raise_for_status()
+            sources[path]=reply.content.decode("utf-8-sig")
+        content=sources[path]
+        if name in result:
+            if result[name] != content:
+                raise ValueError("Ambiguous author module names")
+            return
+        result[name]=content
+        for node in ast.walk(ast.parse(content)):
+            if isinstance(node,ast.ImportFrom) and node.level:
+                if node.level != 1 or not node.module or "." in node.module:
+                    raise ValueError("Unsupported nested author dependency")
+                visit(str(PurePosixPath(path).parent/(node.module+".py")))
+    for path, symbol in [(spec["class_path"],spec["class_name"]),(spec["dataset_path"],spec["dataset_class"])]:
+        visit(path)
+        classes = [n.name for n in ast.parse(sources[path]).body if isinstance(n,ast.ClassDef)]
+        if path == spec["dataset_path"] and symbol not in classes and len(classes)==1:
+            spec["dataset_class"]=classes[0]
+            continue
+        if symbol not in classes:
+            raise ValueError("Author class missing: "+symbol)
+    return result
+
+
+def generate_selector(plan: dict, checkout: Path, directory: Path, slug: str, settings: dict, *, emit=None) -> dict | None:
+    sources=json.loads((directory/"source-excerpts.json").read_text(encoding="utf-8"))
+    spec=binding(plan,sources,advice('candidate',directory))
+    if not spec:
+        if is_data_selector(plan):
+            write_json(directory/'source-excerpts.json',sources)
+            raise SelectorBindingUnavailable('已确认是数据选择方法，但尚未绑定作者注册表、目标数据集与选择器构造；禁止退回通用代码生成重写算法。请核查源码接口。')
+        return None
+    if emit:
+        emit("候选起草 · 绑定作者选择器", f"{spec['class_name']} · {spec['key']}")
+    files=modules(spec,plan,sources)
+    original = {name:hashlib.sha256(content.encode("utf-8")).hexdigest() for name,content in files.items()}
+    folder="projects/"+re.sub(r"[^a-zA-Z0-9_]","_",slug)
+    package=folder.replace("/",".")
+    dataset=PurePosixPath(spec["dataset_path"]).stem
+    selector=PurePosixPath(spec["class_path"]).stem
+    adapter=f"""import math
+from pathlib import Path
+
+import numpy as np
+from opencd.datasets import LEVIR_CD_Dataset
+from opencd.registry import DATASETS
+from .{dataset} import {spec['dataset_class']} as AuthorDataset
+from .{selector} import {spec['class_name']} as AuthorSelector
+
+
+@DATASETS.register_module()
+class PaperSubsetDataset(LEVIR_CD_Dataset):
+    def __init__(self, selection, keep_ratio=0.1, selection_seed=42, **kwargs):
+        self.selection = selection
+        self.keep_ratio = keep_ratio
+        self.selection_seed = selection_seed
+        super().__init__(**kwargs)
+
+    def load_data_list(self):
+        rows = super().load_data_list()
+        paired = AuthorDataset(self.data_root, split='train')
+        if [Path(p).name for p in paired.samples] != [Path(row['img_path'][0]).name for row in rows]:
+            raise ValueError('Author and Open-CD training sample order differs')
+        count = max(1, math.ceil(len(rows) * self.keep_ratio))
+        if self.selection == 'paper':
+            algorithm = AuthorSelector(keep_ratio=self.keep_ratio, seed=self.selection_seed,
+                                       device='cuda', num_workers=0, batch_size=2, **{spec['kwargs']!r})
+            indices = algorithm.select(paired)
+        else:
+            indices = np.random.default_rng(self.selection_seed).choice(len(rows), count, replace=False)
+        indices = [int(i) for i in indices]
+        if len(set(indices)) != count or len(indices) != count or not all(0 <= i < len(rows) for i in indices):
+            raise ValueError('Invalid selected training indices')
+        return [rows[i] for i in indices]
+"""
+    files.update({"__init__.py":"","selection.py":adapter})
+    for name, strategy in (("candidate","paper"),("control","random")):
+        files[name+".py"] = f"""_base_ = '../../configs/bit/bit_r18_256x256_40k_levircd.py'
+custom_imports = dict(imports=['{package}.selection'], allow_failed_imports=False)
+data_root = '{{{{$OPENCD_DATA_ROOT:data/LEVIR-CD}}}}'
+model = dict(pretrained=None)
+test_pipeline = [dict(type='MultiImgLoadImageFromFile'),dict(type='MultiImgLoadAnnotations'),dict(type='MultiImgPackSegInputs')]
+train_dataloader = dict(batch_size=2,num_workers=0,persistent_workers=False,
+    sampler=dict(_delete_=True,type='DefaultSampler',shuffle=True),
+    dataset=dict(type='PaperSubsetDataset',data_root=data_root,selection='{strategy}'))
+val_dataloader = dict(batch_size=1,num_workers=0,persistent_workers=False,
+    dataset=dict(data_root=data_root,pipeline=test_pipeline))
+test_dataloader = dict(batch_size=1,num_workers=0,persistent_workers=False,
+    dataset=dict(data_root=data_root,pipeline=test_pipeline))
+train_cfg = dict(_delete_=True,type='EpochBasedTrainLoop',max_epochs=1,val_interval=1)
+param_scheduler = []
+default_hooks = dict(checkpoint=dict(by_epoch=True,interval=1), logger=dict(interval=50,log_metric_by_epoch=True))
+randomness = dict(seed=42,deterministic=False)
+"""
+    destination=checkout/folder
+    destination.mkdir(parents=True,exist_ok=False)
+    for name, content in files.items():
+        (destination/name).write_text(content,encoding="utf-8")
+        if emit:
+            emit("候选起草 · 已写入文件", destination / name)
+    manifest={"directory":folder,"files":sorted(files),"author_binding":spec,
+              "verified_author_files":original,
+              "integration_contract":{"core_policy":"verbatim_author_source","author_repo":plan['repo'],"author_commit":plan['commit'],
+                  "core_files":sorted(original),"adapter_files":sorted(set(files)-set(original)),
+                  "adapter_generator_sha256":hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+                  "adapter_hashes":{n:hashlib.sha256((destination/n).read_bytes()).hexdigest() for n in set(files)-set(original)},
+                  "forbidden_changes":["scoring_formula","normalization_scope","iteration_recomputation","selection_order"]},
+              "mechanism":plan["mechanism"],"limitations":"Data-selection engineering acceptance only: complete LEVIR training pool, author selector, equal-size random control, one epoch on each selected subset and complete validation/test splits. Not paper performance reproduction; full paper-protocol training requires an explicit user request.",
+              "source_hashes":{n:hashlib.sha256((destination/n).read_bytes()).hexdigest() for n in files}}
+    write_json(directory/"candidate.json",manifest)
+    write_json(directory/"source-excerpts.json",sources)
+    return manifest

@@ -1,0 +1,18 @@
+{
+  "repository": "likyoo/open-cd",
+  "source_root": "../target-repository",
+  "workspace_root": "../paper-workspaces",
+  "artifact_root": "../paper-artifacts",
+  "experiment": {
+    "entry": "/absolute/path/to/open-cd/tools/experiment.py",
+    "runtime": "/absolute/path/to/open-cd/experiments/runtime.local.json",
+    "env": {
+      "OPENCD_DATA_ROOT": "/absolute/path/to/LEVIR-CD/tiles"
+    },
+    "dataset": {
+      "name": "LEVIR-CD",
+      "type": "LEVIR_CD_Dataset",
+      "test_pairs": 2048
+    }
+  }
+}

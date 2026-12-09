@@ -1,0 +1,159 @@
+from .experience import record_event, advice
+"""Bounded candidate correction, comparison and reviewable patch delivery."""
+
+import json
+import os
+import re
+import subprocess
+from pathlib import Path
+
+from .discovery import write_json
+from .paper_candidate import generate
+from .paper_experiment import ACCEPTANCE_STANDARD, collection_fields, digest, execute
+from .paper_review import review
+from .paper_official import official
+from .paper_training import training
+from .validation_failure import classify_failure
+from .workspace import git
+from .paper_harness import checkpoint, fingerprint, repair, source_hashes
+
+
+def delivery(plan: dict, checkout: Path, attempt: Path, slug: str, candidate: dict, settings: dict, *, emit=None) -> dict:
+    execution_advice=advice('validation',attempt)
+    write_json(attempt/'validation-experience-advice.json',{'scope':'advisory_only_not_execution_evidence','guidance':execution_advice})
+    if execution_advice and emit: emit('执行前经验提示',execution_advice)
+    selection_policy=bool(candidate.get('author_binding') and candidate.get('verified_author_files'))
+    write_json(attempt / 'validation-policy.json', {
+        'contribution_type': 'training_data_selection' if selection_policy else 'model_or_module',
+        'initialization': 'configured_carrier_model_and_source_required_feature_weights' if selection_policy else 'official_checkpoint',
+        'evaluation': 'matched_selected_and_equal_size_random_control_full_validation_test' if selection_policy else 'matched_full_test_split',
+        'training': 'existing_contribution_specific_selector_gate' if selection_policy else 'loss_gradient_parameter_update_64_to_128',
+        'persistence': 'existing_selector_experiment_receipts' if selection_policy else 'save_optimizer_resume_new_process_test',
+        'scientific_reproduction': 'unverified', 'collection': 'existing_manual_approval_required',
+    })
+    project = checkout / candidate["directory"]
+    base = git(checkout, "rev-parse", "HEAD")
+    recorded_base = json.loads((attempt / "workflow.json").read_text(encoding="utf-8"))["base_commit"]
+    if base != recorded_base:
+        raise RuntimeError("Candidate checkout differs from the recorded baseline")
+    prior = sorted((attempt / 'checkpoints').glob('*.json'))
+    seen = {json.loads(p.read_text(encoding='utf-8')).get('failure_fingerprint') for p in prior}
+    index = max([int(p.name.split('-')[-1]) for p in attempt.glob('validation-*') if p.is_dir()] or [0])
+    while True:
+        index += 1
+        run = attempt / f"validation-{index}"
+        run.mkdir(exist_ok=False)
+        checkpoint(attempt, checkout, candidate, 'review_requested', validation=str(run))
+        try:
+            judgement = review(project, candidate, attempt, run)
+        except ValueError as error:
+            judgement = {'decision': 'repair', 'findings': [str(error)]}
+        checkpoint(attempt, checkout, candidate, 'review_completed', judgement=judgement)
+        feedback = judgement["findings"]
+        if emit:
+            label = "通过，开始 GPU 验证" if judgement["decision"] == "validate" else "需修正"
+            emit(f"候选审核 · 第 {index} 次", label + "\n" + "\n".join(feedback))
+        if judgement["decision"] == "validate":
+            selection = bool(candidate.get("author_binding") and candidate.get("verified_author_files"))
+            parity = {}
+            try:
+                if selection:
+                    report = execute(checkout, run, candidate, settings, emit=emit)
+                    write_json(run / 'selector-validation-scope.json', {
+                        'scope': 'selector_engineering_only',
+                        'official_model_validation': 'not_applicable',
+                        'scientific_reproduction': 'unverified',
+                    })
+                else:
+                    hashes = {name: digest(project / name) for name in candidate["files"]}
+                    checkpoint(attempt, checkout, candidate, 'official_requested', validation=str(run))
+                    parity = official(plan, checkout, candidate, settings, run, emit)
+                    checkpoint(attempt, checkout, candidate, 'official_completed', evidence=parity)
+                    checkpoint(attempt, checkout, candidate, 'training_requested', validation=str(run))
+                    parity.update(training(plan,checkout,candidate,settings,run,parity,emit))
+                    checkpoint(attempt, checkout, candidate, 'training_completed', evidence=parity)
+                    if hashes != {name: digest(project / name) for name in candidate["files"]}:
+                        raise ValueError("Candidate changed during official checkpoint testing")
+                    outcome = parity.get("author_checkpoint_equivalence", "unverified")
+                    report = {
+                        "acceptance_standard": ACCEPTANCE_STANDARD,
+                        "method_type": "model_or_module",
+                        "evaluation_mode": "official_checkpoint_and_training_function",
+                        "engineering_validation": "passed" if outcome == "passed" and parity.get("training_function_validation") == "passed" else ("failed" if "failed" in (outcome,parity.get("training_function_validation")) else "pending"),
+                        "source_hashes": hashes,
+                        "runner_sha256": digest(Path(settings["entry"])),
+                        "paper_metrics_reproduced": "unverified",
+                        "author_checkpoint_equivalence": outcome,
+                    } | parity
+                    if parity.get("author_checkpoint_report"):
+                        report["author_checkpoint_report_sha256"] = digest(Path(parity["author_checkpoint_report"]))
+                    write_json(run / "experiment-report.json", report)
+                    if report['engineering_validation'] == 'failed':
+                        raise ValueError(report.get('training_function_reason', 'Official or training validation failed'))
+            except (RuntimeError, ValueError) as error:
+                logs = sorted(run.rglob("*.log"), key=lambda p:p.stat().st_mtime, reverse=True)
+                feedback = [str(error)] + [p.read_text(encoding="utf-8",errors="replace")[-5500:] for p in logs[:1]]
+                record_event('repair','execution_failure',run,{'feedback':feedback},['execution_failure'])
+                failure = classify_failure("\n".join(feedback))
+                write_json(run / 'execution-failure.json', {'category': failure, 'evidence': feedback})
+                if failure != 'model_implementation_error':
+                    checkpoint(attempt, checkout, candidate, 'execution_blocked',
+                               failure_category=failure, validation=str(run), findings=feedback)
+                    return {'status': 'validation_blocked', 'failure_category': failure,
+                            'reason': feedback[0], 'attempt': str(attempt), 'validation': str(run)}
+
+            else:
+                if base != git(checkout, "rev-parse", "HEAD"):
+                    raise RuntimeError("Task baseline changed during the experiment")
+                patch = bytearray()
+                for name in candidate["files"]:
+                    relative = (project / name).relative_to(checkout).as_posix()
+                    difference = subprocess.run(["git","diff","--no-index","--binary","--","/dev/null",relative],
+                                                cwd=checkout,capture_output=True)
+                    if difference.returncode != 1:
+                        raise RuntimeError("Cannot export candidate file: " + relative)
+                    patch.extend(difference.stdout)
+                path = attempt / "candidate.patch"
+                path.write_bytes(patch)
+                subprocess.run(["git","apply","--reverse","--check",str(path)],cwd=checkout,check=True)
+                environment = os.environ | {"GIT_INDEX_FILE":str(run / "base.index")}
+                subprocess.run(["git","read-tree",base],cwd=checkout,env=environment,check=True)
+                subprocess.run(["git","apply","--cached","--check",str(path)],cwd=checkout,env=environment,check=True)
+                result = {**collection_fields(report), "base_commit":base, "author_commit":plan["commit"],
+                          "changed_paths":[f"{candidate['directory']}/{name}" for name in candidate["files"]],
+                          "author_checkpoint_equivalence":report["author_checkpoint_equivalence"],
+                          "engineering_validation":report["engineering_validation"],
+                          "acceptance_standard":report["acceptance_standard"],"scientific_reproduction":"unverified",
+                          "experiment_report":str(run / "experiment-report.json"),"patch":str(path),
+                          "patch_sha256":digest(path),"source_hashes":report["source_hashes"]}
+                result.update(parity)
+                if report.get('training_function_validation') in {'pending','failed'} and parity.get('author_checkpoint_equivalence') == 'passed':
+                    result['reason'] = report.get('training_function_reason','训练功能证据不足。')
+                write_json(attempt / "candidate.json",candidate)
+                write_json(attempt / "delivery.json",result)
+                record_event('review','delivery_completed',run,result,['stage_entry'])
+                checkpoint(attempt, checkout, candidate, 'delivered', result=result)
+                return result
+        write_json(run / "repair-request.json", {"findings":feedback})
+        normalized = [re.sub(r'validation-\d+', 'validation-N', item) for item in feedback]
+        signature = fingerprint({'source': source_hashes(checkout, candidate), 'findings': normalized})
+        if signature in seen:
+            checkpoint(attempt, checkout, candidate, 'no_progress', failure_fingerprint=signature, findings=feedback)
+            return {'status': 'validation_failed', 'reason': '重复相同候选及失败依据，已保存检查点；停止无进展修复。', 'attempt': str(attempt)}
+        seen.add(signature)
+        checkpoint(attempt, checkout, candidate, 'repair_requested', failure_fingerprint=signature, findings=feedback)
+        if emit:
+            emit('修正候选', feedback[0], style='yellow')
+        before = source_hashes(checkout, candidate)
+        try:
+            if candidate.get('verified_author_files') or candidate.get('pair_binding'):
+                candidate = repair(plan, checkout, attempt, candidate, feedback, run)
+            else:
+                candidate = generate(plan, checkout, attempt, slug, previous=candidate, feedback=feedback, output=run, emit=emit)
+        except (ValueError, RuntimeError) as error:
+            checkpoint(attempt, checkout, candidate, 'repair_unavailable', reason=str(error))
+            return {'status': 'validation_failed', 'reason': str(error), 'attempt': str(attempt)}
+        write_json(attempt / 'candidate.json', candidate)
+        checkpoint(attempt, checkout, candidate, 'repaired', failure_fingerprint=signature)
+        if source_hashes(checkout, candidate) == before:
+            return {'status': 'validation_failed', 'reason': '修复没有产生候选变化，已保存检查点。', 'attempt': str(attempt)}
