@@ -19,7 +19,7 @@ if str(ROOT / "src") not in sys.path:
 from research_agent.experience.distill import format_guidance
 from research_agent.experience.hooks import advice, record_event
 from research_agent.experience.store import ExperienceStore
-from research_agent.official_assets import _hf_endpoint, drive_checkpoint_asset
+from research_agent.official_assets import MissingEvidence, _hf_endpoint, citations, drive_checkpoint_asset
 from research_agent.official_runner import load_checkpoint
 from research_agent.paper_delivery import _collect_verified_repairs
 from research_agent.repository import fetch_source
@@ -74,6 +74,18 @@ def test_drive_direct_url_and_hf_endpoint():
         assert _hf_endpoint() == "https://huggingface.co"
     with mock.patch.dict(os.environ, {"HF_ENDPOINT": "https://hf-mirror.com/"}):
         assert _hf_endpoint() == "https://hf-mirror.com"
+
+    # Multi-line indented / CRLF verbatim source quotes must be accepted, while altered quotes remain rejected
+    src = "    temp_img1 = TF.normalize(temp_img1, mean=[0.44, 0.44, 0.37])   \r\n        temp_img2 = TF.normalize(temp_img2, mean=[0.34, 0.33, 0.28])\r\n"
+    quote = "temp_img1 = TF.normalize(temp_img1, mean=[0.44, 0.44, 0.37])\ntemp_img2 = TF.normalize(temp_img2, mean=[0.34, 0.33, 0.28])"
+    refs = {f: {"path": "cal_acc.py", "quote": quote} for f in ("checkpoint", "constructor", "normalization", "prediction")}
+    citations({"evidence": refs}, {"cal_acc.py": src})
+    bad_refs = dict(refs, normalization={"path": "cal_acc.py", "quote": "temp_img1 = TF.normalize(temp_img1, mean=[0.99, 0.99, 0.99])"})
+    try:
+        citations({"evidence": bad_refs}, {"cal_acc.py": src})
+        raise AssertionError("Fabricated normalization quote should be rejected")
+    except MissingEvidence:
+        pass
 
 
 def test_load_checkpoint_pytorch20_and_pytorch24_compat():

@@ -149,11 +149,20 @@ def drive_checkpoint_asset(link: str) -> dict | None:
             'source_link':link,'name':identity+'.pth','revision':None,'drive_file_id':identity}
 
 
+def _quote_matches(quote: str, source: str) -> bool:
+    if len(quote.strip()) < 12 or not source:
+        return False
+    if quote in source:
+        return True
+    normalized_quote = re.sub(r"\s+", " ", quote).strip()
+    return len(normalized_quote) >= 12 and normalized_quote in re.sub(r"\s+", " ", source)
+
+
 def citations(spec, sources):
     for field in ("checkpoint", "constructor", "normalization", "prediction"):
         item = spec.get("evidence", {}).get(field, {})
         quote = item.get("quote", "")
-        if len(quote.strip()) < 12 or quote not in sources.get(item.get("path"), ""):
+        if not isinstance(quote, str) or not _quote_matches(quote, sources.get(item.get("path"), "")):
             raise MissingEvidence(f"缺少可核对的作者源码证据：{field}")
 
 
