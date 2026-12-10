@@ -18,6 +18,32 @@ from .workspace import git
 from .paper_harness import checkpoint, fingerprint, repair, source_hashes
 
 
+def _collect_verified_repairs(attempt: Path) -> tuple[list[dict], list[Path]]:
+    history: list[dict] = []
+    evidence: list[Path] = []
+    runs = sorted(
+        (p for p in attempt.glob("validation-*") if p.is_dir()),
+        key=lambda p: int(p.name.split("-")[-1]) if p.name.split("-")[-1].isdigit() else 0,
+    )
+    for prior_run in runs:
+        receipt_path = prior_run / "repair-receipt.json"
+        if not receipt_path.is_file():
+            continue
+        item = {"validation": prior_run.name, "receipt": json.loads(receipt_path.read_text(encoding="utf-8"))}
+        evidence.append(receipt_path)
+        for key, filename in (
+            ("problem", "repair-request.json"),
+            ("failure", "execution-failure.json"),
+            ("proposal", "repair-proposal.json"),
+        ):
+            file_path = prior_run / filename
+            if file_path.is_file():
+                item[key] = json.loads(file_path.read_text(encoding="utf-8"))
+                evidence.append(file_path)
+        history.append(item)
+    return history, evidence
+
+
 def delivery(plan: dict, checkout: Path, attempt: Path, slug: str, candidate: dict, settings: dict, *, emit=None) -> dict:
     execution_advice=advice('validation',attempt)
     write_json(attempt/'validation-experience-advice.json',{'scope':'advisory_only_not_execution_evidence','guidance':execution_advice})
@@ -131,6 +157,11 @@ def delivery(plan: dict, checkout: Path, attempt: Path, slug: str, candidate: di
                     result['reason'] = report.get('training_function_reason','训练功能证据不足。')
                 write_json(attempt / "candidate.json",candidate)
                 write_json(attempt / "delivery.json",result)
+                repair_history, repair_evidence = _collect_verified_repairs(attempt)
+                if repair_history:
+                    record_event('repair', 'repair_verified', run,
+                                 {'problems_and_solutions': repair_history, 'delivery': result},
+                                 ['execution_failure'], extra_evidence=repair_evidence)
                 record_event('review','delivery_completed',run,result,['stage_entry'])
                 checkpoint(attempt, checkout, candidate, 'delivered', result=result)
                 return result

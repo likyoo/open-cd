@@ -177,7 +177,10 @@ def resume_attempt(run: Path, config: Optional[Path] = None, *, emit=None) -> di
         changes = git(checkout, 'status', '--porcelain', '--untracked-files=all').splitlines()
         if any(not row.startswith('?? ' + candidate['directory'] + '/') for row in changes):
             raise ValueError('Unowned workspace changes prevent resume')
-        settings = json.loads((config or Path(__file__).with_name('workspace_config.local.json')).read_text(encoding='utf-8'))['experiment']
+        options = config or Path(__file__).with_name('workspace_config.local.json')
+        from .experience.hooks import configure_from_workspace
+        configure_from_workspace(options)
+        settings = json.loads(options.read_text(encoding='utf-8'))['experiment']
         plan = json.loads((run / 'source-study.json').read_text(encoding='utf-8'))
         result = delivery(plan, checkout, run, slug, candidate, settings, emit=emit)
         if result.get('status') == 'awaiting_collection_review':
@@ -188,6 +191,23 @@ def resume_attempt(run: Path, config: Optional[Path] = None, *, emit=None) -> di
         return state | result
 
 
-def resume_command(run: Path = typer.Argument(...), config: Optional[Path] = typer.Option(None)) -> None:
+def resume_command(
+    run: Path = typer.Argument(...),
+    config: Optional[Path] = typer.Option(None),
+    json_output: bool = typer.Option(False, "--json", help="Print only the machine-readable JSON result"),
+) -> None:
     """Resume a delivery checkpoint; re-audit and revalidate rather than trust partial GPU results."""
-    typer.echo(json.dumps(resume_attempt(run, config), ensure_ascii=False))
+    if json_output:
+        typer.echo(json.dumps(resume_attempt(run, config), ensure_ascii=False))
+        return
+    from issue_agent import terminal_ui as ui
+    from .paper_terminal import show_result
+
+    def emit(title: str, body: object, *, style: str = "cyan", copyable: bool = False) -> None:
+        ui.event(title, body, style=style, copyable=copyable)
+
+    emit("断点续跑", str(run.resolve()))
+    result = resume_attempt(run, config, emit=emit)
+    show_result(ui, result)
+    if result.get("status") in {"failed", "validation_failed", "existing_candidate_needs_review"}:
+        raise typer.Exit(1)

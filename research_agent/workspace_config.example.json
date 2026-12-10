@@ -3,6 +3,7 @@
   "source_root": "../target-repository",
   "workspace_root": "../paper-workspaces",
   "artifact_root": "../paper-artifacts",
+  "experience_root": "../paper-experience",
   "experiment": {
     "entry": "/absolute/path/to/open-cd/tools/experiment.py",
     "runtime": "/absolute/path/to/open-cd/experiments/runtime.local.json",

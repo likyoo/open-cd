@@ -1,5 +1,6 @@
 """Collect file-level leads for manual feasibility review at a fixed GitHub commit."""
 
+import os
 import re
 import time
 from pathlib import Path, PurePosixPath
@@ -11,18 +12,74 @@ import typer
 from .discovery import write_json
 
 
+def _rate_limit_wait(response: requests.Response | None, attempt: int) -> float | None:
+    if response is None or response.status_code not in {403, 429}:
+        return None
+    headers = response.headers or {}
+    retry_after = headers.get("Retry-After")
+    if retry_after and retry_after.isdigit():
+        wait = int(retry_after)
+        return float(wait) if 0 < wait <= 60 else None
+    if headers.get("X-RateLimit-Remaining") == "0":
+        reset = headers.get("X-RateLimit-Reset")
+        if reset and reset.isdigit():
+            wait = int(reset) - int(time.time()) + 1
+            return float(max(1, wait)) if wait <= 60 else None
+    if response.status_code == 429:
+        return float(2 ** attempt)
+    return None
+
+
+def _github_token() -> str:
+    token = (os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or "").strip()
+    if token:
+        return token
+    try:
+        from platformdirs import user_config_dir
+
+        env_path = Path(os.environ.get("MSWEA_GLOBAL_CONFIG_DIR") or user_config_dir("mini-swe-agent")) / ".env"
+        if env_path.is_file():
+            for raw in env_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+                line = raw.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                key, value = line.split("=", 1)
+                if key.strip() in {"GITHUB_TOKEN", "GH_TOKEN"}:
+                    cleaned = value.strip().strip("'\"")
+                    if cleaned:
+                        return cleaned
+    except Exception:
+        pass
+    return ""
+
+
 def fetch_source(url: str, *, timeout: int = 30, **kwargs) -> requests.Response:
     for attempt in range(3):
         try:
-            response = requests.get(url, timeout=timeout, **kwargs)
+            request_kwargs = dict(kwargs)
+            token = _github_token()
+            if url.startswith("https://api.github.com/") and token:
+                headers = dict(request_kwargs.get("headers") or {})
+                headers.setdefault("Authorization", f"Bearer {token}")
+                headers.setdefault("Accept", "application/vnd.github+json")
+                request_kwargs["headers"] = headers
+            response = requests.get(url, timeout=timeout, **request_kwargs)
             response.raise_for_status()
             return response
         except (requests.ConnectionError, requests.Timeout, requests.HTTPError) as exc:
-            if isinstance(exc, requests.HTTPError) and exc.response.status_code not in {500, 502, 503, 504}:
-                raise
+            wait = None
+            if isinstance(exc, requests.HTTPError):
+                if exc.response is not None and exc.response.status_code in {500, 502, 503, 504}:
+                    wait = float(2 ** attempt)
+                else:
+                    wait = _rate_limit_wait(exc.response, attempt)
+                if wait is None:
+                    raise
+            else:
+                wait = float(2 ** attempt)
             if attempt == 2:
                 raise
-            time.sleep(2 ** attempt)
+            time.sleep(wait)
 
 
 def inspect_repository(repo: str) -> dict:

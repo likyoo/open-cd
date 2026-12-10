@@ -15,7 +15,12 @@ from types import ModuleType
 try:
     from .spatial_protocol import load_pair, load_label
 except ImportError:
-    from spatial_protocol import load_pair, load_label
+    _spatial_spec = importlib.util.spec_from_file_location(
+        "_official_spatial_protocol", Path(__file__).with_name("spatial_protocol.py")
+    )
+    _spatial_module = importlib.util.module_from_spec(_spatial_spec)
+    _spatial_spec.loader.exec_module(_spatial_module)
+    load_pair, load_label = _spatial_module.load_pair, _spatial_module.load_label
 
 def author_loss_definition(source: str, name: str) -> str:
     import ast
@@ -51,9 +56,11 @@ def install_compatibility():
 def load_checkpoint(path):
     import numpy as np
     import torch
-    with torch.serialization.safe_globals([np.core.multiarray.scalar,np.dtype,
-                                            type(np.dtype('float64')),type(np.dtype('float32'))]):
-        return torch.load(path,map_location='cpu',weights_only=True)
+    if hasattr(torch.serialization, "safe_globals"):
+        with torch.serialization.safe_globals([np.core.multiarray.scalar, np.dtype,
+                                                type(np.dtype('float64')), type(np.dtype('float32'))]):
+            return torch.load(path, map_location='cpu', weights_only=True)
+    return torch.load(path, map_location='cpu', weights_only=False)
 
 
 def load(name, path):

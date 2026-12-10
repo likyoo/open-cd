@@ -228,6 +228,8 @@ def integrate(paper: str = typer.Argument(..., help="Selected arXiv ID or URL"),
     import json
     records = Path(__file__).resolve().parents[1] / "research_records"
     options = config or Path(__file__).with_name("workspace_config.local.json")
+    from .experience.hooks import configure_from_workspace
+    configure_from_workspace(options)
     settings = json.loads(options.read_text(encoding="utf-8")).get("experiment", {})
     ui = None
     if not json_output:

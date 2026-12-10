@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import os
 import re
 import zipfile
 from pathlib import Path, PurePosixPath
@@ -135,12 +136,16 @@ def unpack_checkpoint_archive(archive: Path, url: str, cache: Path) -> list[dict
     return assets
 
 
+def _hf_endpoint() -> str:
+    return os.environ.get("HF_ENDPOINT", "https://huggingface.co").rstrip("/")
+
+
 def drive_checkpoint_asset(link: str) -> dict | None:
     parsed=urlparse(link)
-    match=re.fullmatch(r'/file/d/([A-Za-z0-9_-]+)/view/?',parsed.path)
+    match=re.fullmatch(r'/file/d/([A-Za-z0-9_-]+)(?:/view)?/?',parsed.path)
     if parsed.hostname!='drive.google.com' or not match: return None
     identity=match.group(1)
-    return {'url':f'https://drive.google.com/uc?export=download&id={identity}',
+    return {'url':f'https://drive.usercontent.google.com/download?id={identity}&export=download&confirm=t',
             'source_link':link,'name':identity+'.pth','revision':None,'drive_file_id':identity}
 
 
@@ -177,11 +182,12 @@ def prepare(plan, candidate, settings, run, emit):
             assets.append(drive)
         elif parsed.hostname == "huggingface.co" and len(parts) >= 2 and parts[0] not in {"datasets", "spaces"}:
             repo = "/".join(parts[:2])
-            info = fetch_source(f"https://huggingface.co/api/models/{repo}", params={"blobs": "true"}).json()
+            hf_base = _hf_endpoint()
+            info = fetch_source(f"{hf_base}/api/models/{repo}", params={"blobs": "true"}).json()
             for row in info.get("siblings", []):
                 name = row["rfilename"]
                 if name.endswith((".pt", ".pth", ".bin")):
-                    assets.append({"url": f"https://huggingface.co/{repo}/resolve/{info['sha']}/{name}",
+                    assets.append({"url": f"{hf_base}/{repo}/resolve/{info['sha']}/{name}",
                                    "source_link": link, "revision": info["sha"], "name": name,
                                    "expected_sha256": row.get("lfs", {}).get("sha256")})
         elif parsed.path.endswith('.zip'):

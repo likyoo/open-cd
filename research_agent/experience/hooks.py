@@ -1,102 +1,216 @@
+import hashlib
 import json
 import os
+import sys
 from pathlib import Path
 
-from .store import ExperienceStore, redact
+from .store import ExperienceStore, SOURCE_STAGES, redact
 
 
-def context() -> tuple[ExperienceStore, dict] | None:
-    root=os.environ.get('OPENCD_EXPERIENCE_ROOT')
-    return (ExperienceStore(Path(root)),json.loads(os.environ.get('OPENCD_EXPERIENCE_ENV','{"runtime":"unidentified"}'))) if root else None
+def _configured_experience_root(config_path: Path | None = None) -> Path | None:
+    env_root = os.environ.get("OPENCD_EXPERIENCE_ROOT", "").strip()
+    if env_root:
+        return Path(env_root).expanduser()
+    cfg_file = config_path or Path(__file__).resolve().parent.parent / "workspace_config.local.json"
+    if cfg_file.is_file():
+        try:
+            data = json.loads(cfg_file.read_text(encoding="utf-8"))
+        except Exception:
+            return None
+        raw = data.get("experience_root")
+        if isinstance(raw, str) and raw.strip():
+            return (cfg_file.parent / Path(raw.strip()).expanduser()).resolve()
+    return None
+
+
+def configure_from_workspace(config_path: Path | None = None) -> Path | None:
+    resolved = _configured_experience_root(config_path)
+    if resolved is not None and not os.environ.get("OPENCD_EXPERIENCE_ROOT", "").strip():
+        os.environ["OPENCD_EXPERIENCE_ROOT"] = str(resolved)
+    return resolved
+
+
+def context(config_path: Path | None = None) -> tuple[ExperienceStore, dict] | None:
+    root = _configured_experience_root(config_path)
+    if not root:
+        return None
+    env = json.loads(os.environ.get("OPENCD_EXPERIENCE_ENV", '{"runtime":"unidentified"}'))
+    return ExperienceStore(root), env
 
 
 def attempt_root(directory: Path) -> Path:
-    return next((p for p in (directory,*directory.parents) if (p/'workflow.json').is_file()),directory)
+    return next((p for p in (directory, *directory.parents) if (p / "workflow.json").is_file()), directory)
 
 
 def stage_environment(environment: dict, stage: str) -> dict:
-    result={k:v for k,v in environment.items() if k!='stage_scopes'}
-    source_stages={'workflow','source_study','candidate','review','repair'}
-    scope=environment.get('stage_scopes',{}).get(stage,'source_only' if stage in source_stages else environment.get('execution_scope','unidentified'))
-    if scope not in {'source_only','cpu','cuda'}: raise ValueError('Invalid stage execution scope')
-    return result|{'execution_scope':scope}
+    result = {k: v for k, v in environment.items() if k != "stage_scopes"}
+    scope = environment.get("stage_scopes", {}).get(
+        stage,
+        "source_only" if stage in SOURCE_STAGES else environment.get("execution_scope", "unidentified"),
+    )
+    if scope not in {"source_only", "cpu", "cuda"}:
+        raise ValueError("Invalid stage execution scope")
+    return result | {"execution_scope": scope}
+
+
+def _format_advice_markdown(matches: list[dict]) -> str:
+    parts = [
+        "\nAdvisory experience only: recheck current source/evidence; never override approval or acceptance.",
+    ]
+    for index, row in enumerate(matches, 1):
+        parts.append(f"\n### 经验 {index}: {redact(row['title'])}\n{redact(row['guidance']).strip()}")
+    return "\n".join(parts)[:12000]
 
 
 def advice(stage: str, directory: Path, symptoms: list[str] | None = None) -> str:
-    configured=context()
-    if not configured: return ''
-    store,environment=configured
-    root=attempt_root(directory)
+    configured = context()
+    if not configured:
+        return ""
+    store, environment = configured
+    root = attempt_root(directory)
     try:
-        snapshot=root/'experience-snapshot.json'
+        snapshot = root / "experience-snapshot.json"
         if not snapshot.exists():
-            rows=[store.skill(p.stem)|{'_skill_sha256':__import__('hashlib').sha256(p.read_bytes()).hexdigest(), '_validation_sha256':__import__('hashlib').sha256((store.root/'validations'/(p.stem+'.json')).read_bytes()).hexdigest()} for p in sorted((store.root/'skills').glob('*.json')) if store.state(p.stem)=='active' and store.validated(p.stem)]
-            store.write(snapshot,{'environment':environment,'skills':rows,'tool_sha256':{p.name:__import__('hashlib').sha256(p.read_bytes()).hexdigest() for p in Path(__file__).parent.glob('*.py')}})
-        frozen=json.loads(snapshot.read_text(encoding='utf-8'))
-        if frozen['environment']!=environment: raise ValueError('Experience environment changed within attempt')
-        query_environment=stage_environment(environment,stage)
-        matches=[]
-        for row in frozen['skills']:
-            scope=row['scope']
-            proof=store.root/'validations'/(row['version']+'.json')
-            if (scope['stage']==stage and set(scope['symptoms'])<=set(symptoms or ['stage_entry'])
-                and all(query_environment.get(k)==v for k,v in scope['environment'].items())
-                and store.valid_evidence(row['evidence']) and proof.is_file()
-                and store.validated(row['version'])
-                and row['_skill_sha256']==__import__('hashlib').sha256((store.root/'skills'/(row['version']+'.json')).read_bytes()).hexdigest()
-                and row['_validation_sha256']==__import__('hashlib').sha256(proof.read_bytes()).hexdigest()):
+            rows = store.active_skills()
+            store.write(
+                snapshot,
+                {
+                    "environment": environment,
+                    "skills": rows,
+                    "index_sha256": hashlib.sha256(store.index_path.read_bytes()).hexdigest()
+                    if store.index_path.is_file()
+                    else None,
+                    "tool_sha256": {
+                        p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in Path(__file__).parent.glob("*.py")
+                    },
+                },
+            )
+        frozen = json.loads(snapshot.read_text(encoding="utf-8"))
+        if frozen["environment"] != environment:
+            raise ValueError("Experience environment changed within attempt")
+        query_environment = stage_environment(environment, stage)
+        symptom_set = set(symptoms or ["stage_entry"])
+        matches = []
+        for row in frozen["skills"]:
+            scope = row["scope"]
+            apply_stages = scope.get("apply_stages", [scope["stage"]])
+            if stage not in apply_stages:
+                continue
+            proactive = stage != scope["stage"]
+            if not proactive and not (set(scope["symptoms"]) <= symptom_set):
+                continue
+            if not store._env_matches(scope["environment"], query_environment):
+                continue
+            if store.valid_evidence(row["evidence"]) and store.validated(row["version"]):
                 matches.append(row)
-        store.write(root/('experience-query-'+stage+'.json'),dict(stage=stage,query_environment=query_environment,snapshot_sha256=__import__('hashlib').sha256(snapshot.read_bytes()).hexdigest(),versions=[r['version'] for r in matches]))
-        return '\nAdvisory experience only: recheck current source/evidence; never override approval or acceptance.\n'+json.dumps(redact(matches),ensure_ascii=False)[:12000] if matches else ''
+        store.write(
+            root / ("experience-query-" + stage + ".json"),
+            dict(
+                stage=stage,
+                query_environment=query_environment,
+                snapshot_sha256=hashlib.sha256(snapshot.read_bytes()).hexdigest(),
+                versions=[r["version"] for r in matches],
+            ),
+        )
+        return _format_advice_markdown(matches) if matches else ""
     except Exception as error:
-        store.write(root/'experience-error.json',{'stage':stage,'error':redact(str(error))})
-        return ''
+        store.write(root / "experience-error.json", {"stage": stage, "error": redact(str(error))})
+        return ""
 
 
 def observed_execution(directory: Path) -> tuple[str, bool]:
-    checkpoints=sorted((attempt_root(directory)/'checkpoints').glob('*.json'),key=lambda p:p.stat().st_mtime_ns)
-    if checkpoints and json.loads(checkpoints[-1].read_text(encoding='utf-8')).get('stage') in {'review_requested','review_completed'}:
-        return 'source_only',False
-    for path in directory.rglob('parity-report.json'):
-        report=json.loads(path.read_text(encoding='utf-8'))
-        if type(report.get('test_pairs')) is int and report['test_pairs']>0:
-            return 'cuda',True
-    requested=any(directory.rglob('experiment-report.json'))
-    for path in (attempt_root(directory)/'checkpoints').glob('*.json'):
-        if json.loads(path.read_text(encoding='utf-8')).get('stage') in {'official_requested','training_requested','official_completed','training_completed'}:
-            requested=True
-    return ('unknown' if requested else 'source_only'),False
+    checkpoints = sorted((attempt_root(directory) / "checkpoints").glob("*.json"), key=lambda p: p.stat().st_mtime_ns)
+    if checkpoints and json.loads(checkpoints[-1].read_text(encoding="utf-8")).get("stage") in {
+        "review_requested",
+        "review_completed",
+    }:
+        return "source_only", False
+    for path in directory.rglob("parity-report.json"):
+        report = json.loads(path.read_text(encoding="utf-8"))
+        if type(report.get("test_pairs")) is int and report["test_pairs"] > 0:
+            return "cuda", True
+    requested = any(directory.rglob("experiment-report.json"))
+    for path in (attempt_root(directory) / "checkpoints").glob("*.json"):
+        if json.loads(path.read_text(encoding="utf-8")).get("stage") in {
+            "official_requested",
+            "training_requested",
+            "official_completed",
+            "training_completed",
+        }:
+            requested = True
+    return ("unknown" if requested else "source_only"), False
 
 
-def record_event(stage: str, outcome: str, directory: Path, details: dict, symptoms: list[str] | None = None) -> str | None:
-    configured=context()
-    if not configured: return None
-    store,environment=configured
+def record_event(
+    stage: str,
+    outcome: str,
+    directory: Path,
+    details: dict,
+    symptoms: list[str] | None = None,
+    *,
+    extra_evidence: list[Path] | None = None,
+) -> str | None:
+    configured = context()
+    if not configured:
+        return None
+    store, environment = configured
     try:
-        paths=[p for p in directory.glob('*.json') if not p.name.startswith('experience-') and p.name!='workflow.json']
-        workflow=directory/'workflow.json'
+        paths = [p for p in directory.glob("*.json") if not p.name.startswith("experience-") and p.name != "workflow.json"]
+        workflow = directory / "workflow.json"
         if workflow.is_file():
-            content=workflow.read_bytes()
-            frozen_workflow=directory/('experience-workflow-'+__import__('hashlib').sha256(content).hexdigest()+'.json')
-            if frozen_workflow.exists() and frozen_workflow.read_bytes()!=content:
-                raise ValueError('Immutable workflow evidence snapshot was modified')
-            if not frozen_workflow.exists(): frozen_workflow.write_bytes(content)
+            content = workflow.read_bytes()
+            frozen_workflow = directory / ("experience-workflow-" + hashlib.sha256(content).hexdigest() + ".json")
+            if frozen_workflow.exists() and frozen_workflow.read_bytes() != content:
+                raise ValueError("Immutable workflow evidence snapshot was modified")
+            if not frozen_workflow.exists():
+                frozen_workflow.write_bytes(content)
             paths.append(frozen_workflow)
-        paths.extend(directory.glob('pair-choice-*.raw.txt'))
-        event_stage=stage
-        observed,gpu_observed=observed_execution(directory)
-        if outcome=='delivery_completed' and gpu_observed: event_stage='validation'
-        elif stage=='validation' and observed=='source_only': event_stage='review'
-        event_environment=stage_environment(environment,event_stage)
-        event_environment['execution_scope']=observed
-        provenance={'configured_execution_scope':environment.get('execution_scope','unidentified'),
-                    'observed_execution_scope':observed,'gpu_execution_observed':gpu_observed,'workflow_stage':stage}
-        identity=store.case(event_stage,outcome,symptoms or ['stage_entry'],event_environment,paths,details|{'provenance':provenance})
-        store.write(directory/'experience-event.json',{'case_id':identity,'stage':event_stage,'workflow_stage':stage,'outcome':outcome})
-        if os.environ.get('OPENCD_EXPERIENCE_DISTILL')=='1':
+        paths.extend(directory.glob("pair-choice-*.raw.txt"))
+        if extra_evidence:
+            paths.extend(p for p in extra_evidence if p.is_file())
+        paths = list(dict.fromkeys(p.resolve() for p in paths if p.is_file()))
+        event_stage = stage
+        observed, gpu_observed = observed_execution(directory)
+        if outcome == "delivery_completed" and gpu_observed:
+            event_stage = "validation"
+        elif stage == "validation" and observed == "source_only":
+            event_stage = "review"
+        event_environment = stage_environment(environment, event_stage)
+        if event_stage not in SOURCE_STAGES:
+            event_environment["execution_scope"] = observed
+        provenance = {
+            "configured_execution_scope": environment.get("execution_scope", "unidentified"),
+            "observed_execution_scope": observed,
+            "gpu_execution_observed": gpu_observed,
+            "workflow_stage": stage,
+        }
+        identity = store.case(
+            event_stage,
+            outcome,
+            symptoms or ["stage_entry"],
+            event_environment,
+            paths,
+            details | {"provenance": provenance},
+        )
+        store.write(
+            directory / "experience-event.json",
+            {"case_id": identity, "stage": event_stage, "workflow_stage": stage, "outcome": outcome},
+        )
+        if os.environ.get("OPENCD_EXPERIENCE_DISTILL", "1") != "0" and outcome == "repair_verified":
             from .distill import distill
-            distill(store,identity)
+
+            version = distill(store, identity)
+            if version and os.environ.get("OPENCD_EXPERIENCE_AUTO_ACTIVATE", "1") == "1" and store.state(version) == "draft":
+                check_cmd = [
+                    sys.executable,
+                    "-c",
+                    'import json,pathlib,sys; d=json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")); '
+                    's=d["skills"][sys.argv[2]]; assert s["title"] and s["guidance"]',
+                    str(store.index_path),
+                    version,
+                ]
+                store.validate_and_activate(version, paths, event_environment, command=check_cmd)
         return identity
     except Exception as error:
-        store.write(directory/'experience-error.json',{'stage':stage,'error':redact(str(error))})
+        store.write(directory / "experience-error.json", {"stage": stage, "error": redact(str(error))})
         return None
