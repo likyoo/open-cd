@@ -34,27 +34,76 @@ def sample_mapping(author_paths: list, target_paths: list) -> list[int]:
     return [positions[key] for key in author]
 
 
-def _factory_call(factory, tree):
-    if isinstance(factory, ast.Lambda) and not factory.args.args:
+def _resolve_constant(node, tree, registry_path: str | None, sources: dict | None):
+    try:
+        return ast.literal_eval(node)
+    except (ValueError, TypeError):
+        pass
+    if not isinstance(node, ast.Name):
+        raise ValueError('Unsupported non-literal preset keyword')
+    # Resolve module-level literal assignment in the registry file itself
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Assign):
+            for target in stmt.targets:
+                if isinstance(target, ast.Name) and target.id == node.id:
+                    return ast.literal_eval(stmt.value)
+        elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and stmt.target.id == node.id and stmt.value is not None:
+            return ast.literal_eval(stmt.value)
+    # Resolve literal constant imported from a sibling module already in sources
+    if registry_path and sources:
+        for stmt in tree.body:
+            if isinstance(stmt, ast.ImportFrom) and stmt.level == 1 and stmt.module:
+                for alias in stmt.names:
+                    if (alias.asname or alias.name) == node.id:
+                        mod_path = str(PurePosixPath(registry_path).parent / (stmt.module.replace('.', '/') + '.py'))
+                        if mod_path in sources:
+                            mod_tree = ast.parse(sources[mod_path])
+                            for mstmt in mod_tree.body:
+                                if isinstance(mstmt, ast.Assign):
+                                    for target in mstmt.targets:
+                                        if isinstance(target, ast.Name) and target.id == alias.name:
+                                            return ast.literal_eval(mstmt.value)
+                                elif isinstance(mstmt, ast.AnnAssign) and isinstance(mstmt.target, ast.Name) and mstmt.target.id == alias.name and mstmt.value is not None:
+                                    return ast.literal_eval(mstmt.value)
+    raise ValueError(f'Unresolvable preset constant: {node.id}')
+
+
+def _factory_call(factory, tree, registry_path: str | None = None, sources: dict | None = None):
+    vararg_name = None
+    kwarg_name = None
+    if isinstance(factory, ast.Lambda):
+        if factory.args.args or factory.args.posonlyargs or factory.args.kwonlyargs:
+            return None
+        vararg_name = factory.args.vararg.arg if factory.args.vararg else None
+        kwarg_name = factory.args.kwarg.arg if factory.args.kwarg else None
         factory = factory.body
     elif isinstance(factory, ast.Name):
         functions = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == factory.id]
         if functions:
             function = functions[0]
             body = [n for n in function.body if not (isinstance(n, ast.Expr) and isinstance(n.value, ast.Constant) and isinstance(n.value.value, str))]
-            if function.args.args or function.args.kwonlyargs or function.args.vararg or function.args.kwarg or len(body) != 1 or not isinstance(body[0], ast.Return):
+            if function.args.args or function.args.posonlyargs or function.args.kwonlyargs or len(body) != 1 or not isinstance(body[0], ast.Return):
                 return None
+            vararg_name = function.args.vararg.arg if function.args.vararg else None
+            kwarg_name = function.args.kwarg.arg if function.args.kwarg else None
             factory = body[0].value
         else:
             factory = ast.Call(func=factory, args=[], keywords=[])
-    if not isinstance(factory, ast.Call) or factory.args or not isinstance(factory.func, ast.Name):
+    if not isinstance(factory, ast.Call) or not isinstance(factory.func, ast.Name):
         return None
-    if any(kw.arg is None for kw in factory.keywords):
-        return None
-    try:
-        kwargs = {kw.arg: ast.literal_eval(kw.value) for kw in factory.keywords}
-    except (ValueError, TypeError):
-        return None
+    for arg in factory.args:
+        if not (vararg_name and isinstance(arg, ast.Starred) and isinstance(arg.value, ast.Name) and arg.value.id == vararg_name):
+            return None
+    kwargs = {}
+    for kw in factory.keywords:
+        if kw.arg is None:
+            if not (kwarg_name and isinstance(kw.value, ast.Name) and kw.value.id == kwarg_name):
+                return None
+            continue
+        try:
+            kwargs[kw.arg] = _resolve_constant(kw.value, tree, registry_path, sources)
+        except (ValueError, TypeError):
+            return None
     return factory.func.id, kwargs
 
 
@@ -76,7 +125,7 @@ def registry_binding(spec: dict, sources: dict) -> dict | None:
             factories = [v for k, v in zip(value.keys, value.values) if isinstance(k, ast.Constant) and k.value == 'factory'] if isinstance(value, ast.Dict) else [value]
             if len(factories) != 1:
                 continue
-            call = _factory_call(factories[0], tree)
+            call = _factory_call(factories[0], tree, spec['registry_path'], sources)
             if call is None:
                 continue
             name, kwargs = call
@@ -130,7 +179,7 @@ def binding(plan: dict, sources: dict, memory: str = '') -> dict | None:
         return referenced[0]
     prompt = """Can this paper's principal contribution be integrated by calling an author class's select(dataset)
 for paired LEVIR images? Only use this template if the original author registry contains its exact public constructor
-as a zero-argument lambda/function returning a class with literal preset keywords, or a direct imported class reference. Dataset class must provide .samples with sorted paths
+as a zero-argument or forwarding (*args, **kw) lambda/function returning a class with literal/constant preset keywords, or a direct imported class reference. Dataset class must provide .samples with sorted paths
 and accept root,split. Reply JSON supported boolean. If true give registry_path, key (the exact paper variant),
 class_path, dataset_path and dataset_class. Choose the published LEVIR preset, not a baseline. Give bare paths. No code."""
     from litellm import completion

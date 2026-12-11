@@ -96,7 +96,15 @@ def delivery(plan: dict, checkout: Path, attempt: Path, slug: str, candidate: di
     prior = sorted((attempt / 'checkpoints').glob('*.json'))
     seen = {json.loads(p.read_text(encoding='utf-8')).get('failure_fingerprint') for p in prior}
     index = max([int(p.name.split('-')[-1]) for p in attempt.glob('validation-*') if p.is_dir()] or [0])
+    max_rounds = int(settings.get('max_validation_rounds', 4))
+    rounds_in_call = 0
     while True:
+        rounds_in_call += 1
+        if rounds_in_call > max_rounds:
+            checkpoint(attempt, checkout, candidate, 'max_rounds_exceeded', rounds=max_rounds)
+            return {'status': 'validation_failed',
+                    'reason': f'已达到最大审核/修正轮数上限（{max_rounds} 轮），已保存检查点并停止，避免无限循环。',
+                    'attempt': str(attempt)}
         index += 1
         run = attempt / f"validation-{index}"
         run.mkdir(exist_ok=False)

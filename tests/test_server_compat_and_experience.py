@@ -556,6 +556,26 @@ def test_resolve_delivery_checks_closes_verified_runtime_checks_and_blocks_unver
             raise AssertionError("Unverified required check should remain open and block acceptance")
 
 
+def test_selector_forwarding_lambda_and_sibling_constant():
+    from research_agent.selector_adapter import registry_binding
+
+    sources = {
+        "datasets/__init__.py": "from .levir_cd import LEVIRCDDataset",
+        "pruning/rtpg_pruner.py": "COEF_LEVIR = {'f1': 0.5, 'f4': 0.5}\nclass FDCPrunePruner:\n    pass\n",
+        "pruning/__init__.py": (
+            "from .rtpg_pruner import FDCPrunePruner, COEF_LEVIR\n"
+            "PRUNER_REGISTRY = {\n"
+            "    'fdc-prune-levir': {'factory': lambda *args, **kw: FDCPrunePruner(*args, **kw, coef=COEF_LEVIR)},\n"
+            "}\n"
+        ),
+    }
+    bound = registry_binding({"registry_path": "pruning/__init__.py", "key": "fdc-prune-levir"}, sources)
+    assert bound is not None
+    assert bound["class_name"] == "FDCPrunePruner"
+    assert bound["class_path"] == "pruning/rtpg_pruner.py"
+    assert bound["kwargs"] == {"coef": {"f1": 0.5, "f4": 0.5}}
+
+
 if __name__ == "__main__":
     test_fetch_source_github_token_and_rate_limit_backoff()
     test_drive_direct_url_and_hf_endpoint()
@@ -566,4 +586,5 @@ if __name__ == "__main__":
     test_resume_command_uses_live_ui_by_default_and_supports_json()
     test_author_repository_discovers_from_project_page_and_arxiv_comments()
     test_resolve_delivery_checks_closes_verified_runtime_checks_and_blocks_unverified()
-    print("PASS: all 9 server compatibility, experience layer, auto CLI, resume UI, repo discovery, and open_checks checks passed")
+    test_selector_forwarding_lambda_and_sibling_constant()
+    print("PASS: all 10 server compatibility, experience layer, auto CLI, resume UI, repo discovery, open_checks, and selector factory checks passed")
