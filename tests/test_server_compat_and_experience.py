@@ -557,23 +557,35 @@ def test_resolve_delivery_checks_closes_verified_runtime_checks_and_blocks_unver
 
 
 def test_selector_forwarding_lambda_and_sibling_constant():
-    from research_agent.selector_adapter import registry_binding
+    from research_agent.selector_adapter import binding, registry_binding
 
     sources = {
         "datasets/__init__.py": "from .levir_cd import LEVIRCDDataset",
+        "datasets/levir_cd.py": "class LEVIRCDDataset:\n    pass\n",
         "pruning/rtpg_pruner.py": "COEF_LEVIR = {'f1': 0.5, 'f4': 0.5}\nclass FDCPrunePruner:\n    pass\n",
         "pruning/__init__.py": (
             "from .rtpg_pruner import FDCPrunePruner, COEF_LEVIR\n"
             "PRUNER_REGISTRY = {\n"
-            "    'fdc-prune-levir': {'factory': lambda *args, **kw: FDCPrunePruner(*args, **kw, coef=COEF_LEVIR)},\n"
+            "    'fdc-p-levir-paper-1.8': {'factory': lambda *a, **kw: FDCPrunePruner(*a, **kw, coef=COEF_LEVIR)},\n"
             "}\n"
         ),
     }
-    bound = registry_binding({"registry_path": "pruning/__init__.py", "key": "fdc-prune-levir"}, sources)
+    bound = registry_binding({"registry_path": "pruning/__init__.py", "key": "fdc-p-levir-paper-1.8"}, sources)
     assert bound is not None
     assert bound["class_name"] == "FDCPrunePruner"
     assert bound["class_path"] == "pruning/rtpg_pruner.py"
     assert bound["kwargs"] == {"coef": {"f1": 0.5, "f4": 0.5}}
+
+    # Chinese mechanism without English word 'select' must still bind exact LEVIR preset without LLM fallback
+    chinese_plan = {
+        "paper": {},
+        "repo": "demo/fdc",
+        "commit": "a" * 40,
+        "mechanism": "面向遥感变化检测的两阶段训练数据剪枝与核心集选择方法。",
+        "adapter": "通过 PRUNER_REGISTRY 使用 fdc-p-levir-paper-1.8 接入训练池。",
+    }
+    bound_cn = binding(chinese_plan, dict(sources))
+    assert bound_cn is not None and bound_cn["key"] == "fdc-p-levir-paper-1.8"
 
 
 if __name__ == "__main__":

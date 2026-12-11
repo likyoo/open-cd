@@ -20,7 +20,7 @@ class SelectorBindingUnavailable(ValueError):
 
 def is_data_selector(plan: dict) -> bool:
     text=' '.join(str(plan.get(k,'')) for k in ('mechanism','adapter'))
-    return bool(re.search(r'data[ -]?(selection|prun)|coreset|training[ -]?(subset|sample).*select',text,re.I))
+    return bool(re.search(r'data[ -]?(selection|prun)|coreset|training[ -]?(subset|sample).*select|数据选择|样本选择|数据剪枝|核心集',text,re.I))
 
 
 def sample_mapping(author_paths: list, target_paths: list) -> list[int]:
@@ -153,8 +153,9 @@ def binding(plan: dict, sources: dict, memory: str = '') -> dict | None:
                 if path not in sources:
                     sources[path]=fetch_source(f"https://raw.githubusercontent.com/{plan['repo']}/{plan['commit']}/{quote(path)}",timeout=30).content.decode('utf-8-sig')
     registries = {}
+    selector_plan = is_data_selector(plan) or 'select' in plan.get('mechanism', '').lower()
     for name, text in sources.items():
-        if not name.endswith('.py') or 'select' not in plan['mechanism'].lower():
+        if not name.endswith('.py') or not selector_plan:
             continue
         try:
             tree = ast.parse(text)
