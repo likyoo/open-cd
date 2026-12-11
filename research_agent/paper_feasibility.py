@@ -164,8 +164,9 @@ def author_repository(selected: SelectedPaper, explicit_repo: str | None = None)
                 **discovery}
     try:
         audit = inspect_repository(next(iter(links)))
-        # PDF/project pages may also cite unrelated repositories. Verify the paper identity before binding.
-        if provenance != paper['url'] or not _extract_github_repos(f"{paper.get('abstract', '')}\n{paper.get('comment', '')}"):
+        # External project pages or PDF bodies may cite unrelated repositories; verify paper identity there.
+        # Links taken directly from the paper's own arXiv /abs/ record (abstract or author Comments) are already author-declared.
+        if provenance != paper['url']:
             readme_candidates = [
                 f for f in audit.get("files", [])
                 if PurePosixPath(f).parent == PurePosixPath(".") and PurePosixPath(f).name.lower().startswith("readme")

@@ -412,8 +412,6 @@ def test_author_repository_discovers_from_project_page_and_arxiv_comments():
     def fake_fetch_abs(url, timeout=15, **kwargs):
         if url == "https://arxiv.org/abs/2611.88888v1":
             return SimpleNamespace(text='<tr><td class="tablecell comments mathjax">Code: https://github.com/lab-cd/another-cd</td></tr>')
-        if url.endswith("/README.md"):
-            return SimpleNamespace(text="# ACD-Net\nPaper: https://arxiv.org/abs/2611.88888")
         raise AssertionError(f"Unexpected URL {url}")
 
     with mock.patch("research_agent.paper_feasibility.fetch_source", side_effect=fake_fetch_abs), \
