@@ -209,14 +209,23 @@ def resolve_delivery_checks(attempt: Path, run: Path, report: dict, parity: dict
         ctype = check['type']
         artifacts: list[Path] | None = None
         if ctype in {'asset_compatibility', 'checkpoint_compatibility'}:
-            if (parity.get('author_checkpoint_equivalence') == 'passed'
+            if report.get('method_type') == 'training_data_selection':
+                check_log = run / 'candidate' / 'check.log'
+                if _valid_matched_control(report) and exp_report.is_file() and check_log.is_file():
+                    artifacts = [exp_report, check_log]
+            elif (parity.get('author_checkpoint_equivalence') == 'passed'
                     or report.get('author_checkpoint_equivalence') == 'passed'):
                 raw_path = _verified_report_path(
                     attempt, report, parity, 'author_checkpoint_report', 'author_checkpoint_report_sha256')
                 if raw_path is not None:
                     artifacts = [raw_path] + ([exp_report] if exp_report.is_file() else [])
         elif ctype == 'training_validation':
-            if (parity.get('training_function_validation') == 'passed'
+            if report.get('method_type') == 'training_data_selection':
+                cand_train = run / 'candidate' / 'train.log'
+                ctrl_train = run / 'control' / 'train.log'
+                if _valid_matched_control(report) and exp_report.is_file() and cand_train.is_file() and ctrl_train.is_file():
+                    artifacts = [exp_report, cand_train, ctrl_train]
+            elif (parity.get('training_function_validation') == 'passed'
                     or report.get('training_function_validation') == 'passed'):
                 raw_path = _verified_report_path(
                     attempt, report, parity, 'training_function_report', 'training_function_report_sha256')

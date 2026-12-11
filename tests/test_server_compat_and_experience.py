@@ -539,6 +539,36 @@ def test_resolve_delivery_checks_closes_verified_runtime_checks_and_blocks_unver
         else:
             raise AssertionError("Missing author_checkpoint_report must not close asset_compatibility")
 
+        # Selector papers (method_type=training_data_selection) close asset_compatibility & training_validation via verified logs + experiment-report.json
+        (run / "candidate").mkdir(parents=True, exist_ok=True)
+        (run / "control").mkdir(parents=True, exist_ok=True)
+        (run / "candidate" / "check.log").write_text("[DCA] N=7120 mu_cr=0.0459\n", encoding="utf-8")
+        (run / "candidate" / "train.log").write_text("Iter(train) [356/356]\n", encoding="utf-8")
+        (run / "control" / "train.log").write_text("Iter(train) [356/356]\n", encoding="utf-8")
+        selector_plan = {
+            "decision": "implement",
+            "check_contract_version": 1,
+            "open_checks": [
+                {"id": "chk-asset-encoder", "type": "asset_compatibility", "required": True, "resolve_at": "assets",
+                 "description": "Verify ResNet-18 feature encoder runs on LEVIR-CD", "expected_evidence": "check.log"},
+                {"id": "chk-training-validation", "type": "training_validation", "required": True, "resolve_at": "training",
+                 "description": "Verify 1-epoch training on selected and random subsets", "expected_evidence": "train.log"},
+            ],
+            "blockers": [],
+            "scope_notes": [],
+        }
+        (attempt / "open-checks.json").unlink()
+        write_json(attempt / "source-study.json", selector_plan)
+        initialize_checks(attempt)
+        selector_report = {
+            "method_type": "training_data_selection",
+            "source_hashes": hashes,
+            "engineering_validation": "passed",
+            "outcomes": valid_outcomes,
+        }
+        resolve_delivery_checks(attempt, run, selector_report, {})
+        require_closed_checks(attempt, hashes)
+
         # Unverified custom check type must still stay open and block acceptance
         plan["open_checks"].append(
             {"id": "c4", "type": "unknown_unverified_type", "required": True, "resolve_at": "validation",
