@@ -363,6 +363,62 @@ def test_resume_command_uses_live_ui_by_default_and_supports_json():
         assert json.loads(echoed[0])["status"] == "awaiting_collection_review"
 
 
+def test_author_repository_discovers_from_project_page_and_arxiv_comments():
+    from research_agent.paper_feasibility import author_repository
+    from research_agent.selected_paper import SelectedPaper
+
+    # Case 1: Abstract has a github.io project page linking to the GitHub repo
+    selected = SelectedPaper(
+        paper={
+            "paper_id": "2611.99999",
+            "version": 1,
+            "title": "Demo Change Detection",
+            "abstract": "Project page: https://demo-author.github.io/demo-cd/.",
+            "url": "https://arxiv.org/abs/2611.99999v1",
+        },
+        assessment={"decision": "review"},
+        metadata_source="https://arxiv.org/abs/2611.99999v1",
+        assessment_source="test",
+    )
+
+    def fake_fetch(url, timeout=15, **kwargs):
+        if "demo-author.github.io" in url:
+            return SimpleNamespace(text='<a href="https://github.com/demo-author/demo-cd.git">Code</a>')
+        raise AssertionError(f"Unexpected URL {url}")
+
+    with mock.patch("research_agent.paper_feasibility.fetch_source", side_effect=fake_fetch), \
+         mock.patch("research_agent.paper_feasibility.inspect_repository", return_value={"repo": "demo-author/demo-cd", "commit": "a" * 40}) as inspect_mock:
+        audit = author_repository(selected)
+        assert audit["repo"] == "demo-author/demo-cd"
+        assert audit["provenance"] == "https://demo-author.github.io/demo-cd/"
+        inspect_mock.assert_called_once_with("demo-author/demo-cd")
+
+    # Case 2: Abstract has no link, but arXiv /abs/ page Comments cell has the GitHub repo
+    selected_abs = SelectedPaper(
+        paper={
+            "paper_id": "2611.88888",
+            "version": 1,
+            "title": "Another CD Paper",
+            "abstract": "We propose a novel change detection method.",
+            "url": "https://arxiv.org/abs/2611.88888v1",
+        },
+        assessment={"decision": "review"},
+        metadata_source="https://arxiv.org/abs/2611.88888v1",
+        assessment_source="test",
+    )
+
+    def fake_fetch_abs(url, timeout=15, **kwargs):
+        if url == "https://arxiv.org/abs/2611.88888v1":
+            return SimpleNamespace(text='<tr><td class="tablecell comments mathjax">Code: https://github.com/lab-cd/another-cd</td></tr>')
+        raise AssertionError(f"Unexpected URL {url}")
+
+    with mock.patch("research_agent.paper_feasibility.fetch_source", side_effect=fake_fetch_abs), \
+         mock.patch("research_agent.paper_feasibility.inspect_repository", return_value={"repo": "lab-cd/another-cd", "commit": "b" * 40}):
+        audit2 = author_repository(selected_abs)
+        assert audit2["repo"] == "lab-cd/another-cd"
+        assert audit2["provenance"] == "https://arxiv.org/abs/2611.88888v1"
+
+
 if __name__ == "__main__":
     test_fetch_source_github_token_and_rate_limit_backoff()
     test_drive_direct_url_and_hf_endpoint()
@@ -371,4 +427,5 @@ if __name__ == "__main__":
     test_experience_distills_only_verified_repairs_and_maintains_unified_skill()
     test_run_auto_chains_search_screen_and_live_ui_integrate()
     test_resume_command_uses_live_ui_by_default_and_supports_json()
-    print("PASS: all 6 server compatibility, experience layer, auto CLI, and resume UI checks passed")
+    test_author_repository_discovers_from_project_page_and_arxiv_comments()
+    print("PASS: all 7 server compatibility, experience layer, auto CLI, resume UI, and repo discovery checks passed")

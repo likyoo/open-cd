@@ -11,11 +11,59 @@ from .selected_paper import SelectedPaper, load
 from .integration_policy import INTEGRATION_POLICY
 
 GITHUB = re.compile(r"https?://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)")
+PROJECT_PAGE = re.compile(r"https?://[A-Za-z0-9_.-]+\.github\.io(?:/[^\s<>)\"']*)?")
+_NON_REPO_OWNERS = {"site", "topics", "orgs", "features", "sponsors", "settings", "notifications", "marketplace", "explore", "about", "pricing"}
+
+
+def _extract_github_repos(text: str) -> set[str]:
+    repos: set[str] = set()
+    for match in GITHUB.findall(text.replace("\\_", "_")):
+        cleaned = match.rstrip(".,;)]}")
+        if cleaned.endswith(".git"):
+            cleaned = cleaned[:-4]
+        owner, _, name = cleaned.partition("/")
+        if owner and name and owner.lower() not in _NON_REPO_OWNERS:
+            repos.add(f"{owner}/{name}")
+    return repos
+
+
+def _discover_github_from_secondary_sources(paper: dict) -> tuple[set[str], str | None]:
+    text = f"{paper.get('abstract', '')}\n{paper.get('comment', '')}"
+    pages = [url.rstrip(".,;)]}") for url in dict.fromkeys(PROJECT_PAGE.findall(text))]
+    for page_url in pages[:3]:
+        try:
+            html = fetch_source(page_url, timeout=15).text
+        except requests.RequestException:
+            continue
+        found = _extract_github_repos(html)
+        if found:
+            return found, page_url
+    abs_url = paper.get("url", "")
+    if abs_url.startswith("https://arxiv.org/abs/"):
+        try:
+            html = fetch_source(abs_url, timeout=15).text
+        except requests.RequestException:
+            return set(), None
+        comment_blocks = re.findall(r'<td class="tablecell comments[^"]*">(.*?)</td>', html, re.S | re.I)
+        combined = "\n".join(comment_blocks)
+        found = _extract_github_repos(combined)
+        if found:
+            return found, abs_url
+        for page_url in [u.rstrip(".,;)]}") for u in dict.fromkeys(PROJECT_PAGE.findall(combined))][:2]:
+            try:
+                page_html = fetch_source(page_url, timeout=15).text
+            except requests.RequestException:
+                continue
+            found = _extract_github_repos(page_html)
+            if found:
+                return found, page_url
+    return set(), None
 
 
 def author_repository(selected: SelectedPaper, explicit_repo: str | None = None) -> dict:
     paper = selected.paper
-    links = {link.rstrip(".") for link in GITHUB.findall(paper["abstract"].replace("\\_", "_"))}
+    links = _extract_github_repos(f"{paper.get('abstract', '')}\n{paper.get('comment', '')}")
+    provenance = paper["url"]
     if explicit_repo:
         if links and links != {explicit_repo}:
             raise ValueError('Explicit author repository conflicts with paper links')
@@ -35,9 +83,14 @@ def author_repository(selected: SelectedPaper, explicit_repo: str | None = None)
             if (links == {audit["repo"]} and audit["paper_id"] == paper["paper_id"]
                 and re.fullmatch("[a-f0-9]{40}", audit["commit"]) and all(url.startswith(prefix) for url in refs)):
                 return dict(audit, provenance=str(prior))
+    if not links:
+        secondary_links, secondary_source = _discover_github_from_secondary_sources(paper)
+        if secondary_links:
+            links = secondary_links
+            provenance = secondary_source or provenance
     if len(links) != 1:
         return {"status": "needs_evidence", "reason": "Author repository ambiguous or absent", "links": sorted(links)}
-    return inspect_repository(links.pop()) | {"provenance": paper["url"]}
+    return inspect_repository(links.pop()) | {"provenance": provenance}
 
 
 def assess_feasibility(selected: SelectedPaper, audit: dict, source: Path) -> dict:

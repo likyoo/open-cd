@@ -44,6 +44,31 @@ def _collect_verified_repairs(attempt: Path) -> tuple[list[dict], list[Path]]:
     return history, evidence
 
 
+def _integration_summary(run: Path, candidate: dict, report: dict, result: dict) -> tuple[dict, list[Path]]:
+    summary = {
+        "method_type": report.get("method_type"),
+        "changed_paths": result.get("changed_paths", []),
+        "author_checkpoint_equivalence": result.get("author_checkpoint_equivalence"),
+        "training_function_validation": result.get("training_function_validation"),
+        "pair_binding": {
+            k: candidate["pair_binding"].get(k)
+            for k in ("input_mode", "spatial_protocol")
+            if candidate.get("pair_binding") and candidate["pair_binding"].get(k) is not None
+        },
+    }
+    evidence: list[Path] = []
+    manifest_path = run / "official-manifest.json"
+    if manifest_path.is_file():
+        evidence.append(manifest_path)
+        protocol = json.loads(manifest_path.read_text(encoding="utf-8")).get("protocol", {})
+        summary["protocol"] = {
+            k: protocol.get(k)
+            for k in ("input_mode", "channels", "output_kind", "output_index", "strip_prefix", "state_dict_key", "spatial_protocol", "training_loss")
+            if protocol.get(k) is not None
+        }
+    return summary, evidence
+
+
 def delivery(plan: dict, checkout: Path, attempt: Path, slug: str, candidate: dict, settings: dict, *, emit=None) -> dict:
     execution_advice=advice('validation',attempt)
     write_json(attempt/'validation-experience-advice.json',{'scope':'advisory_only_not_execution_evidence','guidance':execution_advice})
@@ -162,6 +187,11 @@ def delivery(plan: dict, checkout: Path, attempt: Path, slug: str, candidate: di
                     record_event('repair', 'repair_verified', run,
                                  {'problems_and_solutions': repair_history, 'delivery': result},
                                  ['execution_failure'], extra_evidence=repair_evidence)
+                if report.get('engineering_validation') == 'passed':
+                    pattern_summary, pattern_evidence = _integration_summary(run, candidate, report, result)
+                    record_event('candidate', 'integration_verified', run,
+                                 {'integration_pattern': pattern_summary},
+                                 ['stage_entry'], extra_evidence=pattern_evidence)
                 record_event('review','delivery_completed',run,result,['stage_entry'])
                 checkpoint(attempt, checkout, candidate, 'delivered', result=result)
                 return result

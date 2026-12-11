@@ -196,7 +196,7 @@ def record_event(
             directory / "experience-event.json",
             {"case_id": identity, "stage": event_stage, "workflow_stage": stage, "outcome": outcome},
         )
-        if os.environ.get("OPENCD_EXPERIENCE_DISTILL", "1") != "0" and outcome == "repair_verified":
+        if os.environ.get("OPENCD_EXPERIENCE_DISTILL", "1") != "0" and outcome in {"repair_verified", "integration_verified"}:
             from .distill import distill
 
             version = distill(store, identity)

@@ -78,7 +78,7 @@ def run_auto(
     query: str = DEFAULT_QUERY,
     limit: int = 100,
     page_size: int = 100,
-    max_papers: int = 5,
+    max_papers: int = 0,
     workers: int = 2,
     pause_seconds: float = 2.0,
     config: Optional[Path] = None,
@@ -122,7 +122,9 @@ def run_auto(
     screen_dir = run_dir / "screening"
     ui.event("论文初筛", f"正在并行初筛 {report['candidate_count']} 篇候选论文（workers={workers}）…")
     rows = screen_run(candidates_path, screen_dir, None, workers, export_html=False)
-    selected_rows = [row for row in rows if row["assessment"]["decision"] == "review"][:max_papers]
+    selected_rows = [row for row in rows if row["assessment"]["decision"] == "review"]
+    if max_papers > 0:
+        selected_rows = selected_rows[:max_papers]
     selected_ids = [f"{row['paper_id']}v{row['version']}" for row in selected_rows]
     if not selected_ids:
         summary = {"run_dir": str(run_dir), "discovered": report["candidate_count"], "selected": [], "results": []}
@@ -188,7 +190,7 @@ def auto(
     query: str = typer.Option(DEFAULT_QUERY, help="arXiv field query."),
     limit: int = typer.Option(100, min=1, max=1000),
     page_size: int = typer.Option(100, min=1, max=100),
-    max_papers: int = typer.Option(5, min=1, max=50, help="Max screened papers to integrate in one run."),
+    max_papers: int = typer.Option(0, min=0, max=500, help="Max screened papers to integrate in one run (0 = unlimited)."),
     workers: int = typer.Option(2, min=1, max=8, help="Concurrent LLM workers during screening."),
     pause_seconds: float = typer.Option(2.0, min=0.0, max=60.0, help="Delay between papers for rate-limit safety."),
     config: Optional[Path] = typer.Option(None, help="Workspace config JSON path."),
