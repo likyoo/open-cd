@@ -2,7 +2,10 @@
 
 import json
 import re
-from pathlib import Path
+import io
+import shutil
+import subprocess
+from pathlib import Path, PurePosixPath
 
 import requests
 
@@ -27,37 +30,107 @@ def _extract_github_repos(text: str) -> set[str]:
     return repos
 
 
-def _discover_github_from_secondary_sources(paper: dict) -> tuple[set[str], str | None]:
+def pdf_repository_links(content: bytes) -> set[str]:
+    if len(content) > 25 * 1024 * 1024 or not content.startswith(b'%PDF-'):
+        raise ValueError('Invalid or oversized paper PDF')
+    try:
+        from pypdf import PdfReader
+    except ImportError:
+        try:
+            import pymupdf
+        except ImportError:
+            pymupdf = None
+        if pymupdf is not None:
+            with pymupdf.open(stream=content, filetype='pdf') as document:
+                texts = [page.get_text() + '\n' + '\n'.join(str(link.get('uri', '')) for link in page.get_links()) for page in document]
+                return _extract_github_repos('\n'.join(texts))
+        executable = shutil.which('pdftotext')
+        if not executable:
+            raise RuntimeError('PDF discovery requires pypdf or pdftotext')
+        reply = subprocess.run([executable, '-', '-'], input=content, capture_output=True, timeout=40, check=True)
+        return _extract_github_repos(reply.stdout.decode('utf-8', errors='replace'))
+    reader = PdfReader(io.BytesIO(content))
+    text = []
+    for page in reader.pages[:100]:
+        text.append(page.extract_text() or '')
+        for annotation in page.get('/Annots', []):
+            action = annotation.get_object().get('/A', {})
+            text.append(str(action.get('/URI', '')))
+    return _extract_github_repos('\n'.join(text))
+
+
+def discovery_status(links: set[str], attempts: list[dict]) -> str:
+    if links:
+        return 'found' if len(links) == 1 else 'ambiguous'
+    if any(row['status'] == 'network_error' for row in attempts):
+        return 'network_error'
+    if any(row['status'] == 'extraction_error' for row in attempts):
+        return 'extraction_error'
+    return 'not_found'
+
+
+def discover_repositories(paper: dict) -> dict:
+    attempts = []
+    def read(url, pdf=False):
+        try:
+            response = fetch_source(url, timeout=30, stream=pdf)
+            if pdf:
+                try:
+                    data = bytearray()
+                    for block in response.iter_content(chunk_size=65536):
+                        data.extend(block)
+                        if len(data) > 25 * 1024 * 1024:
+                            raise ValueError('Paper PDF exceeds discovery size limit')
+                    links = pdf_repository_links(bytes(data))
+                    text = ''
+                finally:
+                    response.close()
+            else:
+                text = response.text
+                links = _extract_github_repos(text)
+            attempts.append({'url': url, 'status': 'read', 'links': sorted(links)})
+            return links, text
+        except requests.RequestException as error:
+            attempts.append({'url': url, 'status': 'network_error', 'error_type': type(error).__name__})
+        except (ValueError, RuntimeError, subprocess.SubprocessError) as error:
+            attempts.append({'url': url, 'status': 'extraction_error', 'error_type': type(error).__name__})
+        return set(), ''
+
     text = f"{paper.get('abstract', '')}\n{paper.get('comment', '')}"
-    pages = [url.rstrip(".,;)]}") for url in dict.fromkeys(PROJECT_PAGE.findall(text))]
-    for page_url in pages[:3]:
-        try:
-            html = fetch_source(page_url, timeout=15).text
-        except requests.RequestException:
-            continue
-        found = _extract_github_repos(html)
-        if found:
-            return found, page_url
-    abs_url = paper.get("url", "")
-    if abs_url.startswith("https://arxiv.org/abs/"):
-        try:
-            html = fetch_source(abs_url, timeout=15).text
-        except requests.RequestException:
-            return set(), None
-        comment_blocks = re.findall(r'<td class="tablecell comments[^"]*">(.*?)</td>', html, re.S | re.I)
-        combined = "\n".join(comment_blocks)
-        found = _extract_github_repos(combined)
-        if found:
-            return found, abs_url
-        for page_url in [u.rstrip(".,;)]}") for u in dict.fromkeys(PROJECT_PAGE.findall(combined))][:2]:
-            try:
-                page_html = fetch_source(page_url, timeout=15).text
-            except requests.RequestException:
-                continue
-            found = _extract_github_repos(page_html)
-            if found:
-                return found, page_url
-    return set(), None
+    links = _extract_github_repos(text)
+    provenance = paper.get('url', '')
+    if not links:
+        for page in list(dict.fromkeys(PROJECT_PAGE.findall(text)))[:3]:
+            cleaned = page.rstrip('.,;)]}')
+            links, _ = read(cleaned)
+            if links:
+                provenance = cleaned
+                break
+    abs_url = paper.get('url', '')
+    if not links and abs_url.startswith('https://arxiv.org/abs/'):
+        _, html = read(abs_url)
+        combined = '\n'.join(re.findall(r'<td class="tablecell comments[^"]*">(.*?)</td>', html, re.S | re.I))
+        links = _extract_github_repos(combined)
+        provenance = abs_url
+        if not links:
+            for page in list(dict.fromkeys(PROJECT_PAGE.findall(combined)))[:2]:
+                cleaned = page.rstrip('.,;)]}')
+                links, _ = read(cleaned)
+                if links:
+                    provenance = cleaned
+                    break
+    if not links:
+        pdf_url = paper.get('pdf_url') or abs_url.replace('/abs/', '/pdf/')
+        if re.fullmatch(r'https://arxiv\.org/pdf/[A-Za-z0-9./-]+', pdf_url):
+            links, _ = read(pdf_url, pdf=True)
+            provenance = pdf_url
+    return {'links': sorted(links), 'provenance': provenance, 'attempts': attempts,
+            'discovery_status': discovery_status(links, attempts)}
+
+
+def _discover_github_from_secondary_sources(paper: dict) -> tuple[set[str], str | None]:
+    result = discover_repositories(paper)
+    return set(result['links']), result['provenance']
 
 
 def author_repository(selected: SelectedPaper, explicit_repo: str | None = None) -> dict:
@@ -83,14 +156,49 @@ def author_repository(selected: SelectedPaper, explicit_repo: str | None = None)
             if (links == {audit["repo"]} and audit["paper_id"] == paper["paper_id"]
                 and re.fullmatch("[a-f0-9]{40}", audit["commit"]) and all(url.startswith(prefix) for url in refs)):
                 return dict(audit, provenance=str(prior))
-    if not links:
-        secondary_links, secondary_source = _discover_github_from_secondary_sources(paper)
-        if secondary_links:
-            links = secondary_links
-            provenance = secondary_source or provenance
+    discovery = discover_repositories(paper)
+    links = set(discovery['links'])
+    provenance = discovery['provenance']
     if len(links) != 1:
-        return {"status": "needs_evidence", "reason": "Author repository ambiguous or absent", "links": sorted(links)}
-    return inspect_repository(links.pop()) | {"provenance": provenance}
+        return {'status': 'needs_evidence', 'reason': 'Author repository discovery: ' + discovery['discovery_status'],
+                **discovery}
+    try:
+        audit = inspect_repository(next(iter(links)))
+        # PDF/project pages may also cite unrelated repositories. Verify the paper identity before binding.
+        if provenance != paper['url'] or not _extract_github_repos(f"{paper.get('abstract', '')}\n{paper.get('comment', '')}"):
+            readme_candidates = [
+                f for f in audit.get("files", [])
+                if PurePosixPath(f).parent == PurePosixPath(".") and PurePosixPath(f).name.lower().startswith("readme")
+            ] or ["README.md"]
+            normalize = lambda value: re.sub(r'[^a-z0-9]', '', value.lower())
+            paper_id = str(paper.get('paper_id', '')).lower()
+            norm_title = normalize(paper['title']) if paper.get('title') else ''
+            verified = False
+            fetched_any = False
+            last_error: requests.RequestException | None = None
+            for candidate_name in readme_candidates[:4]:
+                try:
+                    readme = fetch_source(f"https://raw.githubusercontent.com/{audit['repo']}/{audit['commit']}/{candidate_name}").text
+                except requests.RequestException as err:
+                    last_error = err
+                    continue
+                fetched_any = True
+                title_match = bool(norm_title) and norm_title in normalize(readme)
+                id_match = bool(paper_id) and paper_id in readme.lower()
+                if title_match or id_match:
+                    verified = True
+                    break
+            if not verified:
+                if not fetched_any and last_error is not None:
+                    return {'status': 'needs_evidence', 'reason': 'Repository README inspection network error',
+                            **(discovery | {'discovery_status': 'network_error'}), 'error_type': type(last_error).__name__}
+                return {'status': 'needs_evidence', 'reason': 'Discovered repository lacks verified paper identity',
+                        **(discovery | {'discovery_status': 'ambiguous'})}
+    except requests.RequestException as error:
+        return {'status': 'needs_evidence', 'reason': 'Repository inspection network error',
+                **(discovery | {'discovery_status': 'network_error'}), 'error_type': type(error).__name__}
+    return audit | {'provenance': provenance, 'discovery': discovery}
+
 
 
 def assess_feasibility(selected: SelectedPaper, audit: dict, source: Path) -> dict:

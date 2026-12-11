@@ -5,6 +5,7 @@ import sys
 from pathlib import Path
 
 from .store import ExperienceStore, SOURCE_STAGES, redact
+from ..discovery import write_json
 
 
 def _configured_experience_root(config_path: Path | None = None) -> Path | None:
@@ -63,8 +64,14 @@ def _format_advice_markdown(matches: list[dict]) -> str:
 
 
 def advice(stage: str, directory: Path, symptoms: list[str] | None = None) -> str:
-    configured = context()
+    root = attempt_root(directory)
+    try:
+        configured = context()
+    except (ValueError, TypeError, OSError) as error:
+        write_json(root / ('experience-query-' + stage + '.json'), {'stage': stage, 'status': 'configuration_error', 'error_type': type(error).__name__})
+        return ''
     if not configured:
+        write_json(root / ('experience-query-' + stage + '.json'), {'stage': stage, 'status': 'disabled', 'versions': []})
         return ""
     store, environment = configured
     root = attempt_root(directory)
@@ -77,6 +84,7 @@ def advice(stage: str, directory: Path, symptoms: list[str] | None = None) -> st
                 {
                     "environment": environment,
                     "skills": rows,
+                    "index_total": len(store._load_index()["skills"]),
                     "index_sha256": hashlib.sha256(store.index_path.read_bytes()).hexdigest()
                     if store.index_path.is_file()
                     else None,
@@ -91,28 +99,38 @@ def advice(stage: str, directory: Path, symptoms: list[str] | None = None) -> st
         query_environment = stage_environment(environment, stage)
         symptom_set = set(symptoms or ["stage_entry"])
         matches = []
+        rejected = []
         for row in frozen["skills"]:
             scope = row["scope"]
             apply_stages = scope.get("apply_stages", [scope["stage"]])
             if stage not in apply_stages:
+                rejected.append({'version': row['version'], 'reason': 'stage_mismatch'})
                 continue
             proactive = stage != scope["stage"]
             if not proactive and not (set(scope["symptoms"]) <= symptom_set):
+                rejected.append({"version": row["version"], "reason": "symptom_mismatch"})
                 continue
             if not store._env_matches(scope["environment"], query_environment):
+                rejected.append({"version": row["version"], "reason": "environment_mismatch"})
                 continue
             if store.valid_evidence(row["evidence"]) and store.validated(row["version"]):
                 matches.append(row)
+            else:
+                rejected.append({"version": row["version"], "reason": "invalid_evidence_or_validation"})
+        guidance = _format_advice_markdown(matches) if matches else ""
+        (root / ("experience-advice-" + stage + ".md")).write_text(guidance, encoding="utf-8")
         store.write(
             root / ("experience-query-" + stage + ".json"),
             dict(
-                stage=stage,
+                index_total=frozen.get("index_total"), snapshot_eligible=len(frozen["skills"]),
+                stage=stage, status="matched" if matches else "no_match", rejected=rejected,
+                guidance_sha256=hashlib.sha256(guidance.encode()).hexdigest(), guidance_chars=len(guidance),
                 query_environment=query_environment,
                 snapshot_sha256=hashlib.sha256(snapshot.read_bytes()).hexdigest(),
                 versions=[r["version"] for r in matches],
             ),
         )
-        return _format_advice_markdown(matches) if matches else ""
+        return guidance
     except Exception as error:
         store.write(root / "experience-error.json", {"stage": stage, "error": redact(str(error))})
         return ""

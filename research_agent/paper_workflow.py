@@ -1,4 +1,5 @@
 from .experience import advice, record_event
+from .open_checks import initialize_checks
 from .pair_protocol import ProtocolEvidenceMissing
 """Coordinate one selected research task; the discovery commands stay independent."""
 
@@ -97,7 +98,7 @@ def run(paper: str, cfg: WorkspaceConfig, records: Path, snapshot: Path | None, 
                         continue
                     old = json.loads((sibling / "selected.json").read_text(encoding="utf-8"))
                     saved = json.loads((sibling / "source-study.json").read_text(encoding="utf-8"))
-                    if saved.get("decision") == "implement" and usable(saved) and old["paper"] == selected.paper and saved.get("repo") == audit["repo"] and saved.get("commit") == audit["commit"]:
+                    if not fresh and saved.get("check_contract_version") == 1 and saved.get("decision") == "implement" and usable(saved) and old["paper"] == selected.paper and saved.get("repo") == audit["repo"] and saved.get("commit") == audit["commit"]:
                         prior = sibling
                         break
                 if prior:
@@ -109,6 +110,9 @@ def run(paper: str, cfg: WorkspaceConfig, records: Path, snapshot: Path | None, 
                 plan["paper"] = selected.paper
                 plan["research_value"] = selected.assessment["research_value"]
                 write_json(directory / 'source-study.json', plan)
+                initialize_checks(directory)
+                if plan.get('open_checks'):
+                    emit('下游待验证事项', '\n'.join(f"{c['id']} [{c['resolve_at']}] {c['description']}" for c in plan['open_checks']))
                 persist(status={"implement": "candidate_requested", "defer": "deferred",
                                 "needs_evidence": "needs_evidence"}[plan["decision"]],
                         reason=plan.get("reason") or plan["adapter"])

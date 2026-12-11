@@ -5,7 +5,7 @@ from research_agent.source_study import validate_source_report, incomplete_repor
 def test_selector_report_and_budget_exit():
     source = 'class Selector: pass'
     plan = {k:f'{k}: source-backed selector adapter with full training pool and matched control.' for k in ('mechanism','adapter','protocol','control')}
-    plan.update(decision='implement',reason='Selector integration uses training indices; no model checkpoint required.',evidence=[{'path':'selector.py','quote':source}])
+    plan.update(open_checks=[], blockers=[], scope_notes=[], decision='implement',reason='Selector integration uses training indices; no model checkpoint required.',evidence=[{'path':'selector.py','quote':source}])
     validate_source_report(plan,{'selector.py':source})
     assert usable(plan)
     for refs in ([{'path':'missing.py','quote':source}],[{'path':'selector.py','quote':'fabricated source snippet'}]):

@@ -147,6 +147,8 @@ def execute(checkout: Path, directory: Path, candidate: dict, settings: dict, *,
         work = directory / role
         work.mkdir(exist_ok=False)
         results = {}
+        if selection:
+            env["OPENCD_ALIGNMENT_REPORT"] = str(work / "sample-alignment.json")
         for action in ("check", "train", "test"):
             cmd = [sys.executable, "-B", str(entry), action, "--repo-root", str(checkout),
                    "--runtime", str(runtime), "--config", str(config), "--work-dir", str(work)]
@@ -219,5 +221,7 @@ def execute(checkout: Path, directory: Path, candidate: dict, settings: dict, *,
               "author_checkpoint_equivalence": "unverified",
               "outcomes": outcomes, "source_hashes": fingerprint, "runner_sha256": digest(entry),
               "engineering_validation": "passed", "paper_metrics_reproduced": "unverified"}
+    if selection:
+        report["alignment_reports"] = [str(directory / role / "sample-alignment.json") for role in ("candidate", "control")]
     write_json(directory / "experiment-report.json", report)
     return report

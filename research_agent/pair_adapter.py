@@ -60,7 +60,7 @@ def generate_pair(plan: dict, checkout: Path, attempt: Path, slug: str, *, emit=
             if not isinstance(cls,ast.ClassDef):
                 continue
             forward=next((m for m in cls.body if isinstance(m,ast.FunctionDef) and m.name=="forward"),None)
-            if forward and len(forward.args.args) in (2,3):
+            if forward and 2 <= len(forward.args.posonlyargs + forward.args.args) and len(forward.args.posonlyargs + forward.args.args) - len(forward.args.defaults) <= 3 and not forward.args.vararg:
                 candidates[path+"@"+cls.name]=ast.get_source_segment(source,forward)[-2200:]
     if not candidates:
         return None

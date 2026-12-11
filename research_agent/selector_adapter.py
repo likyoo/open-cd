@@ -4,11 +4,12 @@ from .experience import advice
 import ast
 import hashlib
 import json
+import inspect
 import re
 from pathlib import Path, PurePosixPath
 from urllib.parse import quote
 
-import requests
+from .repository import fetch_source
 
 from .discovery import write_json
 
@@ -22,41 +23,75 @@ def is_data_selector(plan: dict) -> bool:
     return bool(re.search(r'data[ -]?(selection|prun)|coreset|training[ -]?(subset|sample).*select',text,re.I))
 
 
-def registry_binding(spec: dict, sources: dict) -> dict | None:
-    datasets=ast.parse(sources.get('datasets/__init__.py',''))
-    matches=[(node.module,alias.name) for node in datasets.body if isinstance(node,ast.ImportFrom) and node.level==1
-             for alias in node.names if re.sub(r'[^a-z0-9]','',alias.name.lower())=='levircddataset']
-    if len(matches)!=1 or spec.get('registry_path') not in sources:
+def sample_mapping(author_paths: list, target_paths: list) -> list[int]:
+    author = [Path(p).stem for p in author_paths]
+    target = [Path(p).stem for p in target_paths]
+    if len(set(author)) != len(author) or len(set(target)) != len(target):
+        raise ValueError('Ambiguous duplicate sample ids')
+    if not author or set(author) != set(target):
+        raise ValueError('Author and target sample sets differ')
+    positions = {key: index for index, key in enumerate(target)}
+    return [positions[key] for key in author]
+
+
+def _factory_call(factory, tree):
+    if isinstance(factory, ast.Lambda) and not factory.args.args:
+        factory = factory.body
+    elif isinstance(factory, ast.Name):
+        functions = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == factory.id]
+        if functions:
+            function = functions[0]
+            body = [n for n in function.body if not (isinstance(n, ast.Expr) and isinstance(n.value, ast.Constant) and isinstance(n.value.value, str))]
+            if function.args.args or function.args.kwonlyargs or function.args.vararg or function.args.kwarg or len(body) != 1 or not isinstance(body[0], ast.Return):
+                return None
+            factory = body[0].value
+        else:
+            factory = ast.Call(func=factory, args=[], keywords=[])
+    if not isinstance(factory, ast.Call) or factory.args or not isinstance(factory.func, ast.Name):
         return None
-    module_path,symbol=matches[0]
-    result=dict(spec,dataset_path='datasets/'+module_path.replace('.','/')+'.py',dataset_class=symbol)
-    tree=ast.parse(sources[spec['registry_path']])
+    if any(kw.arg is None for kw in factory.keywords):
+        return None
+    try:
+        kwargs = {kw.arg: ast.literal_eval(kw.value) for kw in factory.keywords}
+    except (ValueError, TypeError):
+        return None
+    return factory.func.id, kwargs
+
+
+def registry_binding(spec: dict, sources: dict) -> dict | None:
+    datasets = ast.parse(sources.get('datasets/__init__.py', ''))
+    matches = [(node.module, alias.name) for node in datasets.body if isinstance(node, ast.ImportFrom) and node.level == 1 and node.module
+               for alias in node.names if re.sub(r'[^a-z0-9]', '', alias.name.lower()) == 'levircddataset']
+    if len(matches) != 1 or spec.get('registry_path') not in sources:
+        return None
+    module_path, symbol = matches[0]
+    tree = ast.parse(sources[spec['registry_path']])
+    bindings = []
     for table in ast.walk(tree):
-        if not isinstance(table,ast.Dict):
+        if not isinstance(table, ast.Dict):
             continue
-        for key,value in zip(table.keys,table.values):
-            if not isinstance(key,ast.Constant) or key.value!=spec.get('key') or not isinstance(value,ast.Dict):
+        for key, value in zip(table.keys, table.values):
+            if not isinstance(key, ast.Constant) or key.value != spec.get('key'):
                 continue
-            for k,factory in zip(value.keys,value.values):
-                if isinstance(k,ast.Constant) and k.value=='factory' and isinstance(factory,ast.Lambda) and isinstance(factory.body,ast.Call) and isinstance(factory.body.func,ast.Name):
-                    result['class_name']=factory.body.func.id
-                    result['kwargs']={kw.arg:ast.literal_eval(kw.value) for kw in factory.body.keywords if kw.arg}
-                    imports=ast.parse(sources[spec['registry_path']])
-                    paths=[str(PurePosixPath(spec['registry_path']).parent/(node.module.replace('.','/')+'.py'))
-                           for node in imports.body if isinstance(node,ast.ImportFrom) and node.level==1 and node.module
-                           and any(alias.name==result['class_name'] for alias in node.names)]
-                    if len(paths)!=1:
-                        return None
-                    result['class_path']=paths[0]
-                    return result
-    return None
+            factories = [v for k, v in zip(value.keys, value.values) if isinstance(k, ast.Constant) and k.value == 'factory'] if isinstance(value, ast.Dict) else [value]
+            if len(factories) != 1:
+                continue
+            call = _factory_call(factories[0], tree)
+            if call is None:
+                continue
+            name, kwargs = call
+            imports = [(n, alias) for n in tree.body if isinstance(n, ast.ImportFrom) and n.level == 1 and n.module
+                       for alias in n.names if (alias.asname or alias.name) == name]
+            if len(imports) != 1:
+                continue
+            node, alias = imports[0]
+            path = str(PurePosixPath(spec['registry_path']).parent / (node.module.replace('.', '/') + '.py'))
+            bindings.append(dict(spec, class_name=alias.name, class_path=path, kwargs=kwargs,
+                                 dataset_path='datasets/' + module_path.replace('.', '/') + '.py', dataset_class=symbol))
+    return bindings[0] if len(bindings) == 1 else None
 
 
 def binding(plan: dict, sources: dict, memory: str = '') -> dict | None:
-    from litellm import completion
-    from minisweagent.config import get_config_from_spec
-    from minisweagent.models import get_model_name
-    from .repository import fetch_source
     # Resolve the target dataset implementation before asking whether its interface is supported.
     if is_data_selector(plan):
         for path in ['datasets/__init__.py']:
@@ -68,7 +103,16 @@ def binding(plan: dict, sources: dict, memory: str = '') -> dict | None:
                 path='datasets/'+node.module.replace('.','/')+'.py'
                 if path not in sources:
                     sources[path]=fetch_source(f"https://raw.githubusercontent.com/{plan['repo']}/{plan['commit']}/{quote(path)}",timeout=30).content.decode('utf-8-sig')
-    registries = {name: text for name,text in sources.items() if "lambda" in text and "select" in plan["mechanism"].lower()}
+    registries = {}
+    for name, text in sources.items():
+        if not name.endswith('.py') or 'select' not in plan['mechanism'].lower():
+            continue
+        try:
+            tree = ast.parse(text)
+        except SyntaxError:
+            continue
+        if any(isinstance(node, ast.Dict) for node in ast.walk(tree)):
+            registries[name] = text
     if not registries:
         return None
     # A unique exact target-dataset preset already cited by source study needs no second model guess.
@@ -86,9 +130,12 @@ def binding(plan: dict, sources: dict, memory: str = '') -> dict | None:
         return referenced[0]
     prompt = """Can this paper's principal contribution be integrated by calling an author class's select(dataset)
 for paired LEVIR images? Only use this template if the original author registry contains its exact public constructor
-as a lambda returning the class with literal preset keywords. Dataset class must provide .samples with sorted paths
+as a zero-argument lambda/function returning a class with literal preset keywords, or a direct imported class reference. Dataset class must provide .samples with sorted paths
 and accept root,split. Reply JSON supported boolean. If true give registry_path, key (the exact paper variant),
 class_path, dataset_path and dataset_class. Choose the published LEVIR preset, not a baseline. Give bare paths. No code."""
+    from litellm import completion
+    from minisweagent.config import get_config_from_spec
+    from minisweagent.models import get_model_name
     cfg = get_config_from_spec("mini.yaml").get("model", {})
     data = {"paper":plan["paper"], "mechanism":plan["mechanism"],"registries":registries,"dataset_sources":{p:t for p,t in sources.items() if p.startswith('datasets/')},"files_read":list(sources)}
     prompt += memory
@@ -108,8 +155,7 @@ def modules(spec: dict, plan: dict, sources: dict) -> dict:
             raise ValueError("Invalid author module path")
         name = PurePosixPath(path).name
         if path not in sources:
-            reply=requests.get(f"https://raw.githubusercontent.com/{plan['repo']}/{plan['commit']}/{quote(path)}",timeout=30)
-            reply.raise_for_status()
+            reply=fetch_source(f"https://raw.githubusercontent.com/{plan['repo']}/{plan['commit']}/{quote(path)}",timeout=30)
             sources[path]=reply.content.decode("utf-8-sig")
         content=sources[path]
         if name in result:
@@ -139,6 +185,7 @@ def generate_selector(plan: dict, checkout: Path, directory: Path, slug: str, se
     if not spec:
         if is_data_selector(plan):
             write_json(directory/'source-excerpts.json',sources)
+            write_json(directory/'adapter-gap.json', {'category': 'adapter_binding_unavailable', 'recoverable': True, 'core_policy': 'preserve_author_algorithm', 'required_interface': 'source-bound constructor and select(dataset)', 'files_inspected': sorted(sources)})
             raise SelectorBindingUnavailable('已确认是数据选择方法，但尚未绑定作者注册表、目标数据集与选择器构造；禁止退回通用代码生成重写算法。请核查源码接口。')
         return None
     if emit:
@@ -150,6 +197,8 @@ def generate_selector(plan: dict, checkout: Path, directory: Path, slug: str, se
     dataset=PurePosixPath(spec["dataset_path"]).stem
     selector=PurePosixPath(spec["class_path"]).stem
     adapter=f"""import math
+import json
+import os
 from pathlib import Path
 
 import numpy as np
@@ -170,13 +219,20 @@ class PaperSubsetDataset(LEVIR_CD_Dataset):
     def load_data_list(self):
         rows = super().load_data_list()
         paired = AuthorDataset(self.data_root, split='train')
-        if [Path(p).name for p in paired.samples] != [Path(row['img_path'][0]).name for row in rows]:
-            raise ValueError('Author and Open-CD training sample order differs')
+        mapping = sample_mapping(paired.samples, [row['img_path'][0] for row in rows])
+        if os.environ.get('OPENCD_ALIGNMENT_REPORT'):
+            Path(os.environ['OPENCD_ALIGNMENT_REPORT']).write_text(json.dumps(dict(
+                author_ids=[Path(p).stem for p in paired.samples],
+                target_ids=[Path(row['img_path'][0]).stem for row in rows], mapping=mapping)), encoding='utf-8')
         count = max(1, math.ceil(len(rows) * self.keep_ratio))
         if self.selection == 'paper':
             algorithm = AuthorSelector(keep_ratio=self.keep_ratio, seed=self.selection_seed,
                                        device='cuda', num_workers=0, batch_size=2, **{spec['kwargs']!r})
             indices = algorithm.select(paired)
+            indices = list(indices)
+            if any((not isinstance(i, (int, np.integer)) or isinstance(i, bool)) or not 0 <= int(i) < len(mapping) for i in indices):
+                raise ValueError('Invalid author sample index')
+            indices = [mapping[int(i)] for i in indices]
         else:
             indices = np.random.default_rng(self.selection_seed).choice(len(rows), count, replace=False)
         indices = [int(i) for i in indices]
@@ -184,6 +240,7 @@ class PaperSubsetDataset(LEVIR_CD_Dataset):
             raise ValueError('Invalid selected training indices')
         return [rows[i] for i in indices]
 """
+    adapter = adapter.replace("@DATASETS.register_module()", inspect.getsource(sample_mapping) + "\n\n@DATASETS.register_module()")
     files.update({"__init__.py":"","selection.py":adapter})
     for name, strategy in (("candidate","paper"),("control","random")):
         files[name+".py"] = f"""_base_ = '../../configs/bit/bit_r18_256x256_40k_levircd.py'

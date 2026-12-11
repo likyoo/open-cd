@@ -11,6 +11,7 @@ from .repository import fetch_source
 from .discovery import write_json
 from .paper_harness import guard_repetition
 from .integration_policy import INTEGRATION_POLICY
+from .open_checks import validate_checks
 
 
 def usable(plan: dict) -> bool:
@@ -22,6 +23,9 @@ def usable(plan: dict) -> bool:
 
 
 def validate_source_report(answer: dict, reads: dict) -> None:
+    if any(key not in answer for key in ('open_checks', 'blockers', 'scope_notes')):
+        raise ValueError('Submit open_checks, blockers and scope_notes, using empty lists when appropriate')
+    validate_checks(answer)
     if answer.get('decision') not in {'implement','needs_evidence','defer'}:
         raise ValueError('decision must be implement, needs_evidence or defer')
     for key in ('mechanism','adapter','protocol','control','reason'):
@@ -44,7 +48,8 @@ def incomplete_report(exit_status: str, reads: dict, repo: str, commit: str) -> 
     return dict(decision='needs_evidence',reason=f'源码研读未完成有效提交（{exit_status}）。已保存读取内容与执行轨迹；这是研读未完成，不是方法不可集成的结论。',
                 mechanism='尚未完成经核对的核心方法说明。',adapter='尚未完成经核对的 Open-CD 接入方案。',
                 protocol='尚未完成经核对的工程验收协议。',control='尚未完成经核对的匹配对照说明。',
-                evidence=[],repo=repo,commit=commit,source_study_exit=exit_status,files_read=sorted(reads))
+                evidence=[], check_contract_version=1, open_checks=[], blockers=[{'type': 'incomplete_study', 'description': exit_status}],
+                scope_notes=[], repo=repo,commit=commit,source_study_exit=exit_status,files_read=sorted(reads))
 
 
 def source_page(text: str, path: str, offset: int = 0) -> str:
@@ -117,12 +122,23 @@ Do not defer a selector merely for those absences. Only require pretrained featu
 A missing author evaluation script is not by itself exclusion when native Open-CD evaluation can verify the interface.
 Prioritize the chosen method, registry, target dataset, train interface and README. Avoid reading unrelated baselines,
 other datasets and every configuration once the relevant method is identified.
-Choose needs_evidence for unconfirmed compatibility and defer for a concrete exclusion. For either outcome give a specific reason.
+Choose implement when the pinned core implementation and a credible isolated adaptation path are identified.
+Implement authorizes adaptation and validation, not a claim of compatibility or acceptance. Runtime questions such as
+sample alignment, asset compatibility and matched-control experiments belong in open_checks for downstream verifiers.
+Choose needs_evidence only when missing evidence prevents a meaningful adaptation attempt, and defer for a concrete exclusion.
+Submit open_checks as a list of {id,type,required,resolve_at,description,expected_evidence}; ids must be unique,
+required must be boolean and resolve_at must be adaptation/assets/experiment/training/validation.
+Use standard verifiable type values when applicable: dataset_alignment, asset_compatibility, training_validation, or matched_control.
+Submit blockers as a list of {type,description} for issues preventing the attempt; implement requires blockers=[].
+Submit scope_notes as a list of strings for issues outside the chosen target scope. Do not turn unrelated datasets
+or experiments not yet performed into entry blockers. Never mark a runtime check closed from source inspection.
+For every decision give a specific reason. Use empty lists explicitly when there are no checks, blockers or scope notes.
 Return the reason in Chinese in a separate reason string. For network papers read the complete author model, train entry, evaluation entry and inference preprocessing files. Record the actual principal output index, channels/activation and any bias or threshold, distinct A/B normalization and auxiliary training outputs. Identify training/eval
 entry and public configuration, and describe its mapping to Open-CD. Identify required assets and a matched control. Always read the author README and any weight release instructions. For model papers locate official checkpoint links, the target dataset/variant, checkpoint nesting and key prefixes, constructor arguments, and the exact inference normalization/output rules. Missing checkpoint evidence must be explicitly reported; never assume a paper-specific local runner exists.
 Submit decision implement/needs_evidence/defer, strings mechanism, adapter, protocol, control, and evidence array of
 {path,quote} items copied literally from files read. Do not claim execution. {{task}}"""
     prompt += advice('source_study',directory)
+    write_json(directory / "source-study-prompt.json", {"template": prompt})
     agent = DefaultAgent(get_model(config=config.get("model", {})), SourceEnvironment(),
                          **(config["agent"] | {"instance_template": prompt, "step_limit": 0, "cost_limit": 0,
                             "wall_time_limit_seconds": 0, "output_path": directory / "source-study.traj.json"}))
@@ -136,4 +152,4 @@ Submit decision implement/needs_evidence/defer, strings mechanism, adapter, prot
         if emit:
             emit('源码研读 · 待补证据',report['reason'],style='yellow')
         return report
-    return dict(result, repo=repo, commit=sha)
+    return dict(result, repo=repo, commit=sha, check_contract_version=1)

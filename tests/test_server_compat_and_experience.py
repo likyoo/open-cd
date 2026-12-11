@@ -384,16 +384,18 @@ def test_author_repository_discovers_from_project_page_and_arxiv_comments():
     def fake_fetch(url, timeout=15, **kwargs):
         if "demo-author.github.io" in url:
             return SimpleNamespace(text='<a href="https://github.com/demo-author/demo-cd.git">Code</a>')
+        if url.endswith("/readme.md"):
+            return SimpleNamespace(text="# Demo Change Detection\nOfficial code.")
         raise AssertionError(f"Unexpected URL {url}")
 
     with mock.patch("research_agent.paper_feasibility.fetch_source", side_effect=fake_fetch), \
-         mock.patch("research_agent.paper_feasibility.inspect_repository", return_value={"repo": "demo-author/demo-cd", "commit": "a" * 40}) as inspect_mock:
+         mock.patch("research_agent.paper_feasibility.inspect_repository", return_value={"repo": "demo-author/demo-cd", "commit": "a" * 40, "files": ["readme.md"]}) as inspect_mock:
         audit = author_repository(selected)
         assert audit["repo"] == "demo-author/demo-cd"
         assert audit["provenance"] == "https://demo-author.github.io/demo-cd/"
         inspect_mock.assert_called_once_with("demo-author/demo-cd")
 
-    # Case 2: Abstract has no link, but arXiv /abs/ page Comments cell has the GitHub repo
+    # Case 2: Abstract has no link, arXiv /abs/ Comments has GitHub repo, README identifies by arXiv ID
     selected_abs = SelectedPaper(
         paper={
             "paper_id": "2611.88888",
@@ -410,13 +412,150 @@ def test_author_repository_discovers_from_project_page_and_arxiv_comments():
     def fake_fetch_abs(url, timeout=15, **kwargs):
         if url == "https://arxiv.org/abs/2611.88888v1":
             return SimpleNamespace(text='<tr><td class="tablecell comments mathjax">Code: https://github.com/lab-cd/another-cd</td></tr>')
+        if url.endswith("/README.md"):
+            return SimpleNamespace(text="# ACD-Net\nPaper: https://arxiv.org/abs/2611.88888")
         raise AssertionError(f"Unexpected URL {url}")
 
     with mock.patch("research_agent.paper_feasibility.fetch_source", side_effect=fake_fetch_abs), \
-         mock.patch("research_agent.paper_feasibility.inspect_repository", return_value={"repo": "lab-cd/another-cd", "commit": "b" * 40}):
+         mock.patch("research_agent.paper_feasibility.inspect_repository", return_value={"repo": "lab-cd/another-cd", "commit": "b" * 40, "files": ["README.md"]}):
         audit2 = author_repository(selected_abs)
         assert audit2["repo"] == "lab-cd/another-cd"
         assert audit2["provenance"] == "https://arxiv.org/abs/2611.88888v1"
+
+
+    # Case 3: First README is generic, second README_EN.md identifies the paper
+    def fake_fetch_two_readmes(url, timeout=15, **kwargs):
+        if "demo-author.github.io" in url:
+            return SimpleNamespace(text='<a href="https://github.com/demo-author/demo-cd">Code</a>')
+        if url.endswith("/README.md"):
+            return SimpleNamespace(text="# Welcome\nSee README_EN.md")
+        if url.endswith("/README_EN.md"):
+            return SimpleNamespace(text="# Demo Change Detection\nOfficial implementation.")
+        raise AssertionError(f"Unexpected URL {url}")
+
+    with mock.patch("research_agent.paper_feasibility.fetch_source", side_effect=fake_fetch_two_readmes), \
+         mock.patch("research_agent.paper_feasibility.inspect_repository", return_value={"repo": "demo-author/demo-cd", "commit": "c" * 40, "files": ["README.md", "README_EN.md"]}):
+        audit3 = author_repository(selected)
+        assert audit3["repo"] == "demo-author/demo-cd"
+
+    # Case 4: All README requests fail with network error -> discovery_status must be network_error, not ambiguous
+    def fake_fetch_readme_net_err(url, timeout=15, **kwargs):
+        if "demo-author.github.io" in url:
+            return SimpleNamespace(text='<a href="https://github.com/demo-author/demo-cd">Code</a>')
+        raise requests.ConnectionError("connection reset")
+
+    with mock.patch("research_agent.paper_feasibility.fetch_source", side_effect=fake_fetch_readme_net_err), \
+         mock.patch("research_agent.paper_feasibility.inspect_repository", return_value={"repo": "demo-author/demo-cd", "commit": "d" * 40, "files": ["README.md"]}):
+        audit4 = author_repository(selected)
+        assert audit4["status"] == "needs_evidence"
+        assert audit4["discovery_status"] == "network_error"
+
+
+def test_resolve_delivery_checks_closes_verified_runtime_checks_and_blocks_unverified():
+    from research_agent.discovery import write_json
+    from research_agent.open_checks import initialize_checks, require_closed_checks, resolve_delivery_checks
+    from research_agent.paper_experiment import digest
+
+    with tempfile.TemporaryDirectory() as tmp:
+        attempt = Path(tmp)
+        run = attempt / "validation-1"
+        (run / "official-parity").mkdir(parents=True)
+        (run / "training-function").mkdir(parents=True)
+        official_path = run / "official-parity" / "parity-report.json"
+        training_path = run / "training-function" / "training-function-report.json"
+        write_json(official_path, {"author_checkpoint_equivalence": "passed"})
+        write_json(training_path, {"training_function_validation": "passed"})
+        valid_outcomes = {
+            "candidate": {"updates": 20, "counts": {"train": 712, "val": 1024, "test": 2048}, "metrics": {"mIoU": 80.0}},
+            "control": {"updates": 20, "counts": {"train": 712, "val": 1024, "test": 2048}, "metrics": {"mIoU": 79.0}},
+        }
+        write_json(run / "experiment-report.json", {"engineering_validation": "passed", "outcomes": valid_outcomes})
+
+        hashes = {"candidate.py": "abc123"}
+        plan = {
+            "decision": "implement",
+            "check_contract_version": 1,
+            "open_checks": [
+                {"id": "c1", "type": "asset_compatibility", "required": True, "resolve_at": "validation",
+                 "description": "Verify official checkpoint parity", "expected_evidence": "parity-report.json"},
+                {"id": "c2", "type": "training_validation", "required": True, "resolve_at": "training",
+                 "description": "Verify training and resume", "expected_evidence": "training-function-report.json"},
+                {"id": "c3", "type": "matched_control", "required": True, "resolve_at": "experiment",
+                 "description": "Run candidate and random control", "expected_evidence": "experiment-report.json"},
+            ],
+            "blockers": [],
+            "scope_notes": [],
+        }
+        write_json(attempt / "source-study.json", plan)
+        initialize_checks(attempt)
+
+        report = {
+            "source_hashes": hashes,
+            "engineering_validation": "passed",
+            "training_function_validation": "passed",
+            "training_function_report": str(training_path),
+            "training_function_report_sha256": digest(training_path),
+            "outcomes": valid_outcomes,
+        }
+        parity = {
+            "author_checkpoint_equivalence": "passed",
+            "author_checkpoint_report": str(official_path),
+            "author_checkpoint_report_sha256": digest(official_path),
+        }
+        resolve_delivery_checks(attempt, run, report, parity)
+        require_closed_checks(attempt, hashes)
+
+        # Tampering with the real raw official parity report must reopen/fail the gate
+        official_path.write_text('{"tampered": true}', encoding="utf-8")
+        try:
+            require_closed_checks(attempt, hashes)
+        except ValueError as err:
+            assert "artifact changed" in str(err)
+        else:
+            raise AssertionError("Tampering with official parity report must fail require_closed_checks")
+        write_json(official_path, {"author_checkpoint_equivalence": "passed"})
+
+        # Counterexample: matched_control with unequal updates (10 vs 999) must NOT close c3
+        bad_report = dict(report, outcomes={
+            "candidate": {"updates": 10, "counts": {"train": 712}, "metrics": {"mIoU": 80.0}},
+            "control": {"updates": 999, "counts": {"train": 712}, "metrics": {"mIoU": 79.0}},
+        })
+        (attempt / "open-checks.json").unlink()
+        initialize_checks(attempt)
+        resolve_delivery_checks(attempt, run, bad_report, parity)
+        try:
+            require_closed_checks(attempt, hashes)
+        except ValueError as err:
+            assert "c3" in str(err)
+        else:
+            raise AssertionError("Unequal candidate/control updates must not close matched_control")
+
+        # Counterexample: missing author_checkpoint_report path must NOT fall back to experiment-report.json
+        (attempt / "open-checks.json").unlink()
+        initialize_checks(attempt)
+        resolve_delivery_checks(attempt, run, report, {"author_checkpoint_equivalence": "passed"})
+        try:
+            require_closed_checks(attempt, hashes)
+        except ValueError as err:
+            assert "c1" in str(err)
+        else:
+            raise AssertionError("Missing author_checkpoint_report must not close asset_compatibility")
+
+        # Unverified custom check type must still stay open and block acceptance
+        plan["open_checks"].append(
+            {"id": "c4", "type": "unknown_unverified_type", "required": True, "resolve_at": "validation",
+             "description": "Never verified", "expected_evidence": "none"}
+        )
+        (attempt / "open-checks.json").unlink()
+        write_json(attempt / "source-study.json", plan)
+        initialize_checks(attempt)
+        resolve_delivery_checks(attempt, run, report, parity)
+        try:
+            require_closed_checks(attempt, hashes)
+        except ValueError as err:
+            assert "c4" in str(err)
+        else:
+            raise AssertionError("Unverified required check should remain open and block acceptance")
 
 
 if __name__ == "__main__":
@@ -428,4 +567,5 @@ if __name__ == "__main__":
     test_run_auto_chains_search_screen_and_live_ui_integrate()
     test_resume_command_uses_live_ui_by_default_and_supports_json()
     test_author_repository_discovers_from_project_page_and_arxiv_comments()
-    print("PASS: all 7 server compatibility, experience layer, auto CLI, resume UI, and repo discovery checks passed")
+    test_resolve_delivery_checks_closes_verified_runtime_checks_and_blocks_unverified()
+    print("PASS: all 9 server compatibility, experience layer, auto CLI, resume UI, repo discovery, and open_checks checks passed")

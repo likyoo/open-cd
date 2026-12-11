@@ -10,6 +10,7 @@ import typer
 from issue_agent import terminal_ui as ui
 
 from .discovery import write_json
+from .open_checks import require_closed_checks
 from .paper_experiment import ACCEPTANCE_STANDARD, collection_fields, digest
 from .paper_terminal import show_result
 from .workspace import git, task_lock
@@ -28,6 +29,7 @@ def validate(cfg, run: Path) -> tuple:
     proof = load(run / "delivery.json")
     if result["status"] != "awaiting_collection_review" or proof["status"] != result["status"]:
         raise ValueError("该任务尚未就绪，或已收录。")
+    require_closed_checks(run, proof["source_hashes"], proof.get("source_study_sha256"))
     patch = (run / "candidate.patch").resolve(strict=True)
     report_path = Path(proof["experiment_report"]).resolve(strict=True)
     if (patch.parent != run or not report_path.is_relative_to(run)
@@ -100,7 +102,7 @@ def confirm(cfg, run: Path, *, check: bool = False, display: bool = True) -> Non
             write_json(run / "collection.json",record)
             write_json(run / "workflow.json", result | record)
         ui.event("候选已收录到本地工作区", f"{target}\n分支：{branch}",style="green")
-    except (OSError, ValueError, RuntimeError, KeyError) as error:
+    except (OSError, ValueError, RuntimeError, KeyError, TypeError) as error:
         ui.event("收录暂停", str(error), style="yellow")
         raise typer.Exit(1) from error
 

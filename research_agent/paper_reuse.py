@@ -7,6 +7,7 @@ from .arxiv import normalize_id
 from .paper_experiment import ACCEPTANCE_STANDARD, collection_fields, digest
 from .selected_paper import load
 from .workspace import git, status
+from .open_checks import require_closed_checks
 
 
 
@@ -18,6 +19,7 @@ def validate_delivery(origin, result, candidate, checkout, settings):
     from .paper_training import check_training_receipt
 
     origin = origin.resolve()
+    require_closed_checks(origin, result["source_hashes"], result.get("source_study_sha256"))
     project = (checkout / candidate['directory']).resolve()
     if not project.is_relative_to(checkout / 'projects'):
         raise ValueError('Candidate is outside projects')

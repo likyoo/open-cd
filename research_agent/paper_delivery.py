@@ -16,6 +16,7 @@ from .paper_training import training
 from .validation_failure import classify_failure
 from .workspace import git
 from .paper_harness import checkpoint, fingerprint, repair, source_hashes
+from .open_checks import require_closed_checks, resolve_delivery_checks
 
 
 def _collect_verified_repairs(attempt: Path) -> tuple[list[dict], list[Path]]:
@@ -70,6 +71,11 @@ def _integration_summary(run: Path, candidate: dict, report: dict, result: dict)
 
 
 def delivery(plan: dict, checkout: Path, attempt: Path, slug: str, candidate: dict, settings: dict, *, emit=None) -> dict:
+    if plan.get('open_checks') or plan.get('check_contract_version') == 1:
+        saved = json.loads((attempt / 'source-study.json').read_text(encoding='utf-8'))
+        if any(saved.get(key) != plan.get(key) for key in ('decision', 'open_checks', 'blockers', 'scope_notes')):
+            raise ValueError('Delivery checks differ from the persisted source study')
+    plan_hash = digest(attempt / 'source-study.json') if (attempt / 'source-study.json').is_file() else None
     execution_advice=advice('validation',attempt)
     write_json(attempt/'validation-experience-advice.json',{'scope':'advisory_only_not_execution_evidence','guidance':execution_advice})
     if execution_advice and emit: emit('执行前经验提示',execution_advice)
@@ -147,13 +153,22 @@ def delivery(plan: dict, checkout: Path, attempt: Path, slug: str, candidate: di
                 record_event('repair','execution_failure',run,{'feedback':feedback},['execution_failure'])
                 failure = classify_failure("\n".join(feedback))
                 write_json(run / 'execution-failure.json', {'category': failure, 'evidence': feedback})
-                if failure != 'model_implementation_error':
+                import_failure = any(token in '\n'.join(feedback).lower() for token in ('modulenotfounderror', 'importerror:'))
+                if failure != 'model_implementation_error' and not import_failure:
                     checkpoint(attempt, checkout, candidate, 'execution_blocked',
                                failure_category=failure, validation=str(run), findings=feedback)
                     return {'status': 'validation_blocked', 'failure_category': failure,
                             'reason': feedback[0], 'attempt': str(attempt), 'validation': str(run)}
 
             else:
+                try:
+                    resolve_delivery_checks(attempt, run, report, parity)
+                    require_closed_checks(attempt, report['source_hashes'], plan_hash)
+                except (OSError, ValueError, KeyError, TypeError) as error:
+                    checkpoint(attempt, checkout, candidate, 'open_checks_blocked', findings=[str(error)])
+                    return {'status': 'needs_evidence', 'reason': str(error), 'collection_review_ready': False,
+                            'attempt': str(attempt), 'validation': str(run),
+                            'experiment_report': str(run / 'experiment-report.json')}
                 if base != git(checkout, "rev-parse", "HEAD"):
                     raise RuntimeError("Task baseline changed during the experiment")
                 patch = bytearray()
@@ -177,6 +192,8 @@ def delivery(plan: dict, checkout: Path, attempt: Path, slug: str, candidate: di
                           "acceptance_standard":report["acceptance_standard"],"scientific_reproduction":"unverified",
                           "experiment_report":str(run / "experiment-report.json"),"patch":str(path),
                           "patch_sha256":digest(path),"source_hashes":report["source_hashes"]}
+                if plan_hash is not None:
+                    result['source_study_sha256'] = plan_hash
                 result.update(parity)
                 if report.get('training_function_validation') in {'pending','failed'} and parity.get('author_checkpoint_equivalence') == 'passed':
                     result['reason'] = report.get('training_function_reason','训练功能证据不足。')
