@@ -11,6 +11,7 @@ from issue_agent import terminal_ui as ui
 
 from .discovery import write_json
 from .open_checks import require_closed_checks
+from .task_contract import require_same_inputs
 from .paper_experiment import ACCEPTANCE_STANDARD, collection_fields, digest
 from .paper_terminal import show_result
 from .workspace import git, task_lock
@@ -29,6 +30,14 @@ def validate(cfg, run: Path) -> tuple:
     proof = load(run / "delivery.json")
     if result["status"] != "awaiting_collection_review" or proof["status"] != result["status"]:
         raise ValueError("该任务尚未就绪，或已收录。")
+    if proof.get('execution_inputs_sha256'):
+        path = run / 'execution-inputs.json'
+        if not path.is_file() or digest(path) != proof['execution_inputs_sha256']:
+            raise ValueError('Execution input manifest missing or changed')
+        if cfg.configuration_path:
+            settings=load(cfg.configuration_path).get('experiment',{})
+            from .environment_preparation import effective_settings
+            require_same_inputs(run,effective_settings(settings,run),proof['execution_inputs_sha256'])
     require_closed_checks(run, proof["source_hashes"], proof.get("source_study_sha256"))
     patch = (run / "candidate.patch").resolve(strict=True)
     report_path = Path(proof["experiment_report"]).resolve(strict=True)
@@ -55,11 +64,21 @@ def validate(cfg, run: Path) -> tuple:
         if not manifest.is_relative_to(run) or digest(manifest) != report["official_manifest_sha256"]:
             raise ValueError("官方验收清单与报告不一致。")
     candidate = load(run / "candidate.json")
+    if candidate.get("execution_adapter_version") == 1:
+        from .adaptive_workflow import verify_pinned_candidate
+        plan = load(run/"source-study.json")
+        verify_pinned_candidate(plan,candidate,load(run/"source-excerpts.json"),Path(result["workspace"])/candidate["directory"])
+        if not cfg.configuration_path:
+            raise ValueError('Generated adapter collection requires an explicit runtime configuration')
+        from .adaptive_workflow import validate_delivery_evidence
+        from .environment_preparation import effective_settings
+        validate_delivery_evidence(run,candidate,report,effective_settings(load(cfg.configuration_path).get('experiment',{}),run))
     folder = PurePosixPath(candidate["directory"])
     if len(folder.parts) != 2 or folder.parts[0] != "projects" or folder.name == "..":
         raise ValueError("候选目录必须是 projects 下独立的项目目录。")
     names = set(proof["source_hashes"])
-    if not names or any(PurePosixPath(n).name != n or not n.endswith(".py") for n in names):
+    from .author_dependencies import safe_relative, RESOURCE_SUFFIXES
+    if not names or any(not safe_relative(n) or PurePosixPath(n).suffix not in RESOURCE_SUFFIXES | {'.py'} for n in names):
         raise ValueError("候选文件不符合项目范围。")
     files = {str(folder / name) for name in names}
     actual = {line.split("\t",2)[-1] for line in git(cfg.source_root,"apply","--numstat",str(patch)).splitlines()}
@@ -95,7 +114,8 @@ def confirm(cfg, run: Path, *, check: bool = False, display: bool = True) -> Non
             if current_branch != branch or checked["patch_sha256"] != proof["patch_sha256"]:
                 raise ValueError("确认期间目标分支或补丁发生变化。")
             git(target,"apply",str(patch))
-            if any(digest(target / file) != proof["source_hashes"][PurePosixPath(file).name] for file in files):
+            folder=PurePosixPath(load(run/'candidate.json')['directory'])
+            if any(digest(target / file) != proof["source_hashes"][PurePosixPath(file).relative_to(folder).as_posix()] for file in files):
                 raise RuntimeError("应用后文件校验失败，请检查目标工作区。")
             record = {"status":"applied_to_target","target":str(target),"branch":branch,
                       "patch_sha256":proof["patch_sha256"],"applied_at":datetime.now(timezone.utc).isoformat()}

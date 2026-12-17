@@ -1,3 +1,4 @@
+from .candidate_tree import candidate_paths
 """Revalidate a completed integration before reusing it offline."""
 
 import re
@@ -8,6 +9,7 @@ from .paper_experiment import ACCEPTANCE_STANDARD, collection_fields, digest
 from .selected_paper import load
 from .workspace import git, status
 from .open_checks import require_closed_checks
+from .task_contract import require_same_inputs
 
 
 
@@ -18,14 +20,17 @@ def validate_delivery(origin, result, candidate, checkout, settings):
     from .paper_review import review
     from .paper_training import check_training_receipt
 
+    if candidate.get('adapter_strategy')=='generated_selector_v1':
+        settings=settings|{'entry':str(Path(__file__).with_name('native_experiment.py'))}
     origin = origin.resolve()
+    from .environment_preparation import effective_settings
+    settings=effective_settings(settings,origin)
+    require_same_inputs(origin, settings, result.get('execution_inputs_sha256'))
     require_closed_checks(origin, result["source_hashes"], result.get("source_study_sha256"))
     project = (checkout / candidate['directory']).resolve()
     if not project.is_relative_to(checkout / 'projects'):
         raise ValueError('Candidate is outside projects')
-    paths = list(project.iterdir())
-    if (any(not p.is_file() or p.is_symlink() for p in paths)
-        or result['source_hashes'] != {p.name: digest(p) for p in paths}):
+    if result['source_hashes'] != {name: digest(path) for name, path in candidate_paths(project).items()}:
         raise ValueError('Candidate source changed')
     if candidate.get('pair_binding') and candidate.get('adapter_digest') != digest(Path(pair_adapter.__file__)):
         raise ValueError('Model adapter generator changed')
@@ -35,6 +40,9 @@ def validate_delivery(origin, result, candidate, checkout, settings):
         with TemporaryDirectory() as folder:
             if review(project, candidate, origin, Path(folder))['decision'] != 'validate':
                 raise ValueError('Selector contract no longer passes review')
+    if candidate.get("execution_adapter_version") == 1:
+        from .adaptive_workflow import verify_pinned_candidate
+        verify_pinned_candidate(load(origin/"source-study.json"),candidate,load(origin/"source-excerpts.json"),project)
     patch = origin / "candidate.patch"
     report_path = Path(result["experiment_report"]).resolve()
     if (not report_path.is_relative_to(origin.resolve()) or Path(result["patch"]).resolve() != patch.resolve()
@@ -47,10 +55,15 @@ def validate_delivery(origin, result, candidate, checkout, settings):
     if not collection_fields(report)['collection_review_ready']:
         raise ValueError('Historical delivery has incomplete acceptance evidence')
     if report.get('method_type') != 'training_data_selection':
+        if candidate.get('execution_adapter_version') == 1:
+            from .adaptive_workflow import validate_delivery_evidence
+            validate_delivery_evidence(origin,candidate,report,settings)
+            return report
         if report.get('evaluation_mode') != 'official_checkpoint_and_training_function':
             raise ValueError('Model requires official and training evidence')
         check_training_receipt(report, origin, report['source_hashes'])
-        if report['training_verifier_sha256'] != digest(Path(settings['entry']).with_name('verify_model_training.py')):
+        from .paper_training import verifier_for
+        if report['training_verifier_sha256'] != digest(verifier_for(settings, candidate)):
             raise ValueError('Training verifier changed')
         manifest = Path(report['official_manifest']).resolve(strict=True)
         parity = Path(report['author_checkpoint_report']).resolve(strict=True)
@@ -98,10 +111,7 @@ def reuse(paper, cfg, slug, variant, settings):
             project = (checkout / candidate["directory"]).resolve()
             if not project.is_relative_to(checkout / "projects"):
                 continue
-            paths = list(project.iterdir())
-            if any(not p.is_file() or p.is_symlink() for p in paths):
-                continue
-            if result["source_hashes"] != {p.name: digest(p) for p in paths}:
+            if result['source_hashes'] != {name: digest(path) for name, path in candidate_paths(project).items()}:
                 continue
             changes = git(checkout, "status", "--porcelain", "--untracked-files=all").splitlines()
             if any(not row.startswith("?? " + candidate["directory"] + "/") for row in changes):

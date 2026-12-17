@@ -6,6 +6,8 @@ def classify_failure(message: str) -> str:
     if any(value in text for value in ('cuda out of memory', 'torch.outofmemoryerror',
                                        'cublas_status_alloc_failed', 'not enough memory')):
         return 'resource_insufficient'
+    if any(value in text for value in ('native build toolchain', 'ninja is required', 'cuda_home environment variable is not set', 'nvcc not found', 'cl.exe failed', 'microsoft visual c++')):
+        return 'environment_error'
     if 'bad escape' in text and '_substitute_env_variables' in text:
         return 'environment_error'
     if any(value in text for value in ('modulenotfounderror', 'importerror:', 'dll load failed',

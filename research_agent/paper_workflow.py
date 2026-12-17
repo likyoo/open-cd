@@ -1,5 +1,6 @@
 from .experience import advice, record_event
 from .open_checks import initialize_checks
+from .task_contract import preparation
 from .pair_protocol import ProtocolEvidenceMissing
 """Coordinate one selected research task; the discovery commands stay independent."""
 
@@ -41,7 +42,7 @@ def run(paper: str, cfg: WorkspaceConfig, records: Path, snapshot: Path | None, 
         def persist(**updates) -> None:
             stages = {"author_source": "定位作者仓库并核对版本", "feasibility": "评估 Open-CD 接入条件",
                       "source_study": "研读固定版本的实现、训练和评估入口", "workspace": "准备独立 Open-CD 工作区",
-                      "candidate": "准备候选实现和对照配置", "validation": "审核候选并验证 GPU 实验"}
+                      "candidate": "准备候选实现和对照配置", "preparation":"自动补齐源码所需数据/输入/输出适配", "validation": "审核候选并验证 GPU 实验"}
             if updates.get("stage") in stages and updates["stage"] != state["stage"]:
                 emit("当前阶段", stages[updates["stage"]])
             state.update(updates)
@@ -98,7 +99,7 @@ def run(paper: str, cfg: WorkspaceConfig, records: Path, snapshot: Path | None, 
                         continue
                     old = json.loads((sibling / "selected.json").read_text(encoding="utf-8"))
                     saved = json.loads((sibling / "source-study.json").read_text(encoding="utf-8"))
-                    if not fresh and saved.get("check_contract_version") == 1 and saved.get("decision") == "implement" and usable(saved) and old["paper"] == selected.paper and saved.get("repo") == audit["repo"] and saved.get("commit") == audit["commit"]:
+                    if not fresh and saved.get("check_contract_version") == 1 and saved.get("study_contract_version") == 2 and saved.get("decision") == "implement" and usable(saved) and old["paper"] == selected.paper and saved.get("repo") == audit["repo"] and saved.get("commit") == audit["commit"]:
                         prior = sibling
                         break
                 if prior:
@@ -120,6 +121,12 @@ def run(paper: str, cfg: WorkspaceConfig, records: Path, snapshot: Path | None, 
                 emit("源码判断 · " + action_label[plan["decision"]], state["reason"])
                 emit("源码依据", "\n".join(dict.fromkeys(item["path"] for item in plan["evidence"])))
                 if plan["decision"] == "implement":
+                    gaps = preparation(plan, settings, directory)
+                    if gaps and not settings.get('enable_preparation', True):
+                        persist(stage='preparation', status='needs_evidence', failure_category='capability_or_resource_gap',
+                                reason='Required data/input protocol needs preparation; see preparation.json', preparation_gaps=gaps)
+                        emit('实验准备待完成', state['reason'], style='yellow')
+                        return state
                     emit("候选起草方案", plan["adapter"])
                     emit("拟执行的实验与对照", plan["protocol"] + "\n" + plan["control"])
                     from .paper_candidate import generate
@@ -148,7 +155,8 @@ def run(paper: str, cfg: WorkspaceConfig, records: Path, snapshot: Path | None, 
                             dirty = git(checkout,"status","--porcelain","--untracked-files=all").splitlines()
                             if any(not row.startswith("?? " + saved["directory"] + "/") for row in dirty):
                                 continue
-                            paths = {f.name:digest(f) for f in project.iterdir() if f.is_file()}
+                            from .candidate_tree import candidate_paths
+                            paths = {name:digest(f) for name,f in candidate_paths(project).items()}
                             if saved.get("source_hashes") != paths:
                                 continue
                             if saved.get("pair_binding"):
@@ -188,19 +196,34 @@ def run(paper: str, cfg: WorkspaceConfig, records: Path, snapshot: Path | None, 
                             return state
                     emit("独立工作区", checkout)
                     persist(stage="candidate")
+                    if candidate is None and gaps:
+                        from .adaptive_workflow import prepare_candidate
+                        from .official_assets import MissingEvidence
+                        persist(stage='preparation', status='running')
+                        try:
+                            candidate = prepare_candidate(plan, checkout, directory, slug, settings, emit=emit)
+                        except MissingEvidence as error:
+                            persist(status='needs_evidence', failure_category='resource_gap', reason=str(error))
+                            emit('准备缺少必要资源', str(error), style='yellow')
+                            return state
                     if candidate is None:
                         from .selector_adapter import generate_selector, SelectorBindingUnavailable
                         try:
                             candidate = generate_selector(plan, checkout, directory, slug, settings, emit=emit)
                         except SelectorBindingUnavailable as error:
-                            persist(status='needs_evidence',reason=str(error))
-                            emit('作者选择器绑定 · 待补证据',str(error),style='yellow')
-                            return state
+                            if settings.get('enable_preparation', True):
+                                from .adaptive_workflow import prepare_candidate
+                                candidate = prepare_candidate(plan, checkout, directory, slug, settings, emit=emit)
+                            else:
+                                persist(status='needs_evidence',reason=str(error))
+                                emit('作者选择器绑定 · 待补证据',str(error),style='yellow')
+                                return state
                         if candidate is None:
                             from .pair_adapter import generate_pair
                             candidate = generate_pair(plan, checkout, directory, slug, emit=emit)
                         if candidate is None:
-                            candidate = generate(plan, checkout, directory, slug, emit=emit)
+                            candidate = generate(plan, checkout, directory, slug, emit=emit,
+                                                 runtime_adapter=settings.get('enable_preparation', True), settings=settings)
                     write_json(directory / "candidate.json",candidate)
                     from .paper_delivery import delivery
                     persist(stage="validation")

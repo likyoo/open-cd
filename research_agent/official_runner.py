@@ -1,8 +1,11 @@
 """GPU paired-image parity runner; protocol comes from per-task source evidence."""
 
 import ctypes
+import ast
+import builtins
 import hashlib
 import importlib.util
+import importlib
 import json
 import math
 import os
@@ -22,18 +25,78 @@ except ImportError:
     _spatial_spec.loader.exec_module(_spatial_module)
     load_pair, load_label = _spatial_module.load_pair, _spatial_module.load_label
 
+def extract_loss(source: str, name: str) -> str:
+    tree = ast.parse(source)
+    definitions = {}
+    imports = {}
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.ClassDef)):
+            definitions[node.name] = node
+        elif isinstance(node, (ast.Assign, ast.AnnAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            for target in targets:
+                if isinstance(target, ast.Name):
+                    definitions[target.id] = node
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            module = node.module if isinstance(node, ast.ImportFrom) else None
+            for alias in node.names:
+                root = (module or alias.name).split('.')[0]
+                if root in {'torch', 'numpy', 'math'} and not getattr(node, 'level', 0):
+                    imports[alias.asname or (alias.name if module else alias.name.split('.')[0])] = node
+    if name not in definitions or not isinstance(definitions[name], (ast.FunctionDef, ast.ClassDef)):
+        raise ValueError('Author loss function/class not found')
+    selected = set()
+    visiting = set()
+    def visit(symbol):
+        if symbol in selected:
+            return
+        if symbol in visiting:
+            raise ValueError('Recursive author loss dependencies are unsupported')
+        if symbol in imports:
+            selected.add(symbol)
+            return
+        if symbol not in definitions:
+            raise ValueError('Author loss has unsupported external dependencies: ' + symbol)
+        visiting.add(symbol)
+        node = definitions[symbol]
+        if isinstance(node, (ast.Assign, ast.AnnAssign)):
+            ast.literal_eval(node.value)
+        for call in (n for n in ast.walk(node) if isinstance(n, ast.Call)):
+            func = call.func
+            terminal = func.id if isinstance(func, ast.Name) else func.attr if isinstance(func, ast.Attribute) else ''
+            if isinstance(node, ast.FunctionDef) and terminal == symbol:
+                raise ValueError('Recursive author loss dependencies are unsupported')
+            if terminal in {'eval', 'exec', 'open', '__import__', 'load', 'save', 'load_state_dict_from_url', 'system', 'popen'} or terminal.startswith('download'):
+                raise ValueError('Author loss may not perform I/O or dynamic execution')
+        local = {n.id for n in ast.walk(node) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)}
+        local |= {n.arg for n in ast.walk(node) if isinstance(n, ast.arg)}
+        local |= {n.name for n in ast.walk(node) if isinstance(n, (ast.FunctionDef, ast.ClassDef))}
+        loaded = {n.id for n in ast.walk(node) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)}
+        for dependency in sorted(loaded - local - set(dir(builtins))):
+            visit(dependency)
+        visiting.remove(symbol)
+        selected.add(symbol)
+    visit(name)
+    nodes = {id(imports[s] if s in imports else definitions[s]) for s in selected}
+    return '\n\n'.join(ast.get_source_segment(source, node) for node in tree.body if id(node) in nodes) + '\n'
+
+
+def loss_target(spec: dict, labels):
+    if spec.get('target_layout') == 'N1HW':
+        labels = labels.unsqueeze(1) if labels.ndim == 3 else labels
+    elif spec.get('target_layout') == 'NHW':
+        labels = labels.squeeze(1) if labels.ndim == 4 else labels
+    if spec.get('target_dtype') == 'float':
+        labels = labels.float()
+    elif spec.get('target_dtype') == 'long':
+        labels = labels.long()
+    return labels
+
+
 def author_loss_definition(source: str, name: str) -> str:
     import ast
-    tree=ast.parse(source)
-    node=next((n for n in tree.body if isinstance(n,ast.ClassDef) and n.name==name),None)
-    if node is None: raise ValueError('Author loss class not found')
-    defined={n.id for n in ast.walk(node) if isinstance(n,ast.Name) and isinstance(n.ctx,ast.Store)}
-    defined.update(n.arg for n in ast.walk(node) if isinstance(n,ast.arg))
-    defined.update(n.name for n in ast.walk(node) if isinstance(n,(ast.FunctionDef,ast.ClassDef)))
-    loaded={n.id for n in ast.walk(node) if isinstance(n,ast.Name) and isinstance(n.ctx,ast.Load)}
-    if loaded-defined-{'torch','nn','super','float','int','tuple','range','len','ValueError','list','sum'}:
-        raise ValueError('Author loss class has unsupported external dependencies')
-    return 'import torch\nfrom torch import nn\n\n'+ast.get_source_segment(source,node)+'\n'
+    import builtins
+    return extract_loss(source, name)
 
 
 def call_author(model, first, second, protocol):
@@ -49,6 +112,8 @@ def install_compatibility():
     import timm
     if 'timm.layers' not in sys.modules and importlib.util.find_spec('timm.layers') is None:
         shim=ModuleType('timm.layers')
+        legacy = importlib.import_module('timm.models.layers')
+        shim.__dict__.update({name: value for name, value in vars(legacy).items() if not name.startswith('__')})
         shim.trunc_normal_=torch.nn.init.trunc_normal_
         sys.modules['timm.layers']=shim
 
@@ -77,6 +142,21 @@ def load_author(directory, module_path):
     target = (directory/path).resolve()
     if not target.is_relative_to(directory.resolve()) or path.suffix != ".py":
         raise ValueError("Invalid author entry path")
+    if (directory / 'source-layout.json').is_file():
+        package = '_official_reference_' + hashlib.sha256(str(directory.resolve()).encode()).hexdigest()[:16]
+        initializer = directory / '__init__.py'
+        if initializer.is_file():
+            spec = importlib.util.spec_from_file_location(package, initializer, submodule_search_locations=[str(directory)])
+            namespace = importlib.util.module_from_spec(spec)
+            sys.modules[package] = namespace
+            spec.loader.exec_module(namespace)
+        else:
+            namespace = ModuleType(package)
+            namespace.__path__ = [str(directory)]
+            sys.modules[package] = namespace
+        module = importlib.import_module(package + '.' + module_path.removesuffix('.py').replace('/', '.'))
+        module.__compatibility_receipt__ = {'policy': 'source-layout-v2', 'source_sha256': hashlib.sha256(target.read_bytes()).hexdigest()}
+        return module
     package = "_official_reference"
     current = directory
     for part in (None, *path.parts[:-1]):

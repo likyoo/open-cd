@@ -27,6 +27,7 @@ class WorkspaceConfig:
     source_root: Path
     workspace_root: Path
     artifact_root: Path
+    configuration_path: Path | None = None
 
     @classmethod
     def load(cls, path: Path | None = None, *, env: dict | None = None) -> "WorkspaceConfig":
@@ -41,7 +42,7 @@ class WorkspaceConfig:
             if not isinstance(value, str) or not value.strip():
                 raise ValueError(f"Configure {name} in JSON or OPENCD_{name.upper()}")
             values[name] = value.strip() if name == "repository" else (base / Path(value).expanduser()).resolve()
-        return cls(**values)
+        return cls(**values, configuration_path=path.resolve() if path else None)
 
     def validate(self) -> None:
         if not re.fullmatch(r"[\w.-]+/[\w.-]+", self.repository) or any(

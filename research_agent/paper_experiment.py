@@ -32,13 +32,14 @@ def collection_fields(report: dict) -> dict:
     return {'status':status,'approval_required':True,'collection_review_ready':status == 'awaiting_collection_review'}
 
 
-def sample_keys(rows: list, data_root: Path, split: str) -> set[str]:
+def sample_keys(rows: list, data_root: Path, split: str, layout: dict | None = None) -> set[str]:
+    layout=layout or {'before':'A','after':'B','label':'label'}
     selected = set()
     for row in rows:
         before, after = map(Path, row["img_path"])
         label = Path(row["seg_map_path"])
-        name = before.name
-        expected = [data_root / split / kind / name for kind in ("A","B","label")]
+        name = before.resolve().relative_to((data_root/split/layout['before']).resolve()).as_posix()
+        expected = [(data_root / split / layout[k] / name).resolve() for k in ('before','after','label')]
         if [p.resolve() for p in (before,after,label)] != expected or name in selected:
             raise ValueError(f"Invalid {split} sample identity: {name}")
         selected.add(name)
@@ -130,14 +131,25 @@ def execute(checkout: Path, directory: Path, candidate: dict, settings: dict, *,
             env[name] = Path(env[name]).resolve(strict=True).as_posix()
     env["OPENCD_ENGINEERING_INIT"] = "random"
     env["PYTHONUTF8"] = "1"
+    env["OPENCD_EXPERIMENT_ENTRY"]=str(Path(settings.get("extension_entry",settings["entry"])).resolve())
     data_root = Path(env["OPENCD_DATA_ROOT"]).resolve(strict=True)
-    pool = {split: {p.name for p in (data_root / split / "A").glob("*.png")} for split in LEVIR_SPLITS}
-    if {split: len(names) for split,names in pool.items()} != LEVIR_SPLITS:
-        raise ValueError("Engineering acceptance requires the complete LEVIR-CD 7120/1024/2048 splits")
+    generated=candidate.get('adapter_strategy')=='generated_selector_v1'
+    layout=candidate.get('data_layout',{'before':'A','after':'B','label':'label'}) if generated else {'before':'A','after':'B','label':'label'}
+    from .author_dependencies import safe_relative
+    if set(layout)!={'before','after','label'} or any(not safe_relative(v) for v in layout.values()):
+        raise ValueError('Explicit safe paired data layout required')
+    pool = {split:{p.relative_to(data_root/split/layout['before']).as_posix() for p in (data_root/split/layout['before']).rglob('*') if p.is_file()} for split in ('train','val','test')}
+    full_counts={split:len(names) for split,names in pool.items()}
+    if not generated and full_counts!=LEVIR_SPLITS:
+        raise ValueError('Engineering acceptance requires the complete LEVIR-CD 7120/1024/2048 splits')
+    if generated and (not all(full_counts.values()) or full_counts['test']!=settings['dataset']['test_pairs']):
+        raise ValueError('Configured full new-dataset split counts mismatch')
     selection = bool(candidate.get("author_binding") and candidate.get("verified_author_files"))
     methods = "training_data_selection" if selection else "model_or_module"
     identities = {}
     outcomes = {}
+    comparison_signatures=set()
+    initial_checkpoints=set()
     project = (checkout / candidate["directory"]).resolve(strict=True)
     if not project.is_relative_to(checkout):
         raise ValueError("Candidate is outside the task checkout")
@@ -149,9 +161,16 @@ def execute(checkout: Path, directory: Path, candidate: dict, settings: dict, *,
         results = {}
         if selection:
             env["OPENCD_ALIGNMENT_REPORT"] = str(work / "sample-alignment.json")
+            env['OPENCD_SELECTION_FILE'] = str(work / 'selection.json')
+            env['OPENCD_FEATURE_ASSET_REPORT'] = str(work / 'feature-assets.json')
+            import hashlib
+            env['OPENCD_SELECTION_CONTEXT'] = hashlib.sha256(json.dumps(fingerprint, sort_keys=True).encode()).hexdigest()
+        selection_hash = None
         for action in ("check", "train", "test"):
             cmd = [sys.executable, "-B", str(entry), action, "--repo-root", str(checkout),
                    "--runtime", str(runtime), "--config", str(config), "--work-dir", str(work)]
+            if generated:
+                cmd.extend(['--initial-checkpoint',str(directory/'carrier-init.pth')])
             if action == "test":
                 cmd.extend(["--checkpoint", results["train"]["checkpoint"]])
             title = {"check": "GPU 检查", "train": "GPU 训练", "test": "加载检查点测试"}[action]
@@ -174,18 +193,26 @@ def execute(checkout: Path, directory: Path, candidate: dict, settings: dict, *,
                 raise RuntimeError("GPU execution provenance mismatch")
             if action == "check":
                 counts = result["dataset_counts"]
-                expected = dict(LEVIR_SPLITS)
+                expected = dict(full_counts)
+                if generated:
+                    comparison_signatures.add(result['runtime']['comparison_signature'])
+                    initial_checkpoints.add(result['initial_checkpoint_sha256'])
                 if selection:
                     expected["train"] = math.ceil(expected["train"] * 0.1)
                 if counts != expected:
                     raise ValueError(f"{role} requires dataset sizes {expected}, found {counts}")
                 records = json.loads((work / "dataset-samples.json").read_text(encoding="utf-8"))
-                identities[role] = {split: sample_keys(records.get(split, []), data_root, split) for split in pool}
+                identities[role] = {split: sample_keys(records.get(split, []), data_root, split, layout) for split in pool}
                 for split,names in identities[role].items():
                     if len(names) != expected[split] or not names <= pool[split]:
                         raise ValueError(f"{role} did not load the expected {split} samples")
                 if selection and role == "control" and identities["candidate"]["train"] == identities["control"]["train"]:
                     raise ValueError("Paper and random control selected the same samples; no selection contrast")
+            if selection:
+                current_selection = digest(work / 'selection.json')
+                if selection_hash is not None and current_selection != selection_hash:
+                    raise ValueError('Training/test selection differs from checked selection')
+                selection_hash = current_selection
             if action == "train":
                 count = results["check"]["dataset_counts"]["train"]
                 if (result["epoch"] < 1 or result.get("sampler") != "DefaultSampler"
@@ -208,20 +235,24 @@ def execute(checkout: Path, directory: Path, candidate: dict, settings: dict, *,
             label = candidate["pair_binding"]["key"].split("@")[-1]
         outcomes[role] = {"model": model, "label": label,
                           "changed_metrics": changed_scores(work / "test.log"),
-                          "counts": results["check"]["dataset_counts"], "updates": results["train"]["iteration"],
+                          "selection_sha256": selection_hash, "counts": results["check"]["dataset_counts"], "updates": results["train"]["iteration"],
                           "checkpoint": str(trained), "sha256": digest(trained), "metrics": results["test"]["metrics"]}
     if (outcomes["candidate"]["updates"] != outcomes["control"]["updates"]
         or outcomes["candidate"]["counts"] != outcomes["control"]["counts"]):
         raise ValueError("Comparison used unequal update budgets or different split sizes")
+    if generated and (len(comparison_signatures)!=1 or len(initial_checkpoints)!=1):
+        raise ValueError('Selection and random control did not share carrier initialization/configuration')
     if fingerprint != {name: digest(project / name) for name in candidate["files"]}:
         raise ValueError("Candidate source changed during validation")
     report = {"acceptance_standard": ACCEPTANCE_STANDARD, "method_type": methods,
-              "training_pool": LEVIR_SPLITS["train"],
+              "training_pool": full_counts["train"],
               "method_evidence": "pinned_author_selector_and_distinct_matched_control" if selection else "reviewed_model_and_native_gpu_execution",
               "author_checkpoint_equivalence": "unverified",
               "outcomes": outcomes, "source_hashes": fingerprint, "runner_sha256": digest(entry),
               "engineering_validation": "passed", "paper_metrics_reproduced": "unverified"}
     if selection:
+        report["feature_asset_requirements"] = candidate.get("feature_asset_requirements", [])
+        report["feature_asset_report"] = str(directory / "candidate" / "feature-assets.json") if candidate.get("feature_asset_requirements") else None
         report["alignment_reports"] = [str(directory / role / "sample-alignment.json") for role in ("candidate", "control")]
     write_json(directory / "experiment-report.json", report)
     return report

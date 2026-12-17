@@ -32,6 +32,8 @@ def configure_from_workspace(config_path: Path | None = None) -> Path | None:
 
 
 def context(config_path: Path | None = None) -> tuple[ExperienceStore, dict] | None:
+    if os.environ.get("OPENCD_EXPERIENCE_ENABLED", "1") == "0":
+        return None
     root = _configured_experience_root(config_path)
     if not root:
         return None
@@ -49,7 +51,8 @@ def stage_environment(environment: dict, stage: str) -> dict:
         stage,
         "source_only" if stage in SOURCE_STAGES else environment.get("execution_scope", "unidentified"),
     )
-    if scope not in {"source_only", "cpu", "cuda"}:
+    # Unknown query scope can receive source guidance, never imply CPU/CUDA validation.
+    if scope not in {"source_only", "cpu", "cuda", "unidentified"}:
         raise ValueError("Invalid stage execution scope")
     return result | {"execution_scope": scope}
 

@@ -1,3 +1,4 @@
+from .task_skills import task_guidance
 from .experience import advice
 """Mini's read-only author-source inspection at the task's pinned Git commit."""
 
@@ -12,6 +13,7 @@ from .discovery import write_json
 from .paper_harness import guard_repetition
 from .integration_policy import INTEGRATION_POLICY
 from .open_checks import validate_checks
+from .task_contract import validate_contract
 
 
 def usable(plan: dict) -> bool:
@@ -22,7 +24,10 @@ def usable(plan: dict) -> bool:
                 str(item.get("path", "")).endswith(".py") for item in evidence))
 
 
-def validate_source_report(answer: dict, reads: dict) -> None:
+def validate_source_report(answer: dict, reads: dict, *, require_contract: bool = False) -> None:
+    if require_contract and answer.get("execution_contract") is None:
+        raise ValueError("Submit source-backed execution_contract; do not assume RGB/LEVIR defaults")
+    validate_contract(answer)
     if any(key not in answer for key in ('open_checks', 'blockers', 'scope_notes')):
         raise ValueError('Submit open_checks, blockers and scope_notes, using empty lists when appropriate')
     validate_checks(answer)
@@ -102,7 +107,7 @@ def study(selected, audit: dict, directory: Path, *, emit=None) -> dict:
             if command.startswith("submit "):
                 try:
                     answer = json.loads(command[7:])
-                    validate_source_report(answer,reads)
+                    validate_source_report(answer,reads, require_contract=True)
                 except (ValueError, KeyError, TypeError) as error:
                     return {"exception_info": "", "returncode": 1, "output": str(error)}
                 result.update(answer)
@@ -129,6 +134,10 @@ Choose needs_evidence only when missing evidence prevents a meaningful adaptatio
 Submit open_checks as a list of {id,type,required,resolve_at,description,expected_evidence}; ids must be unique,
 required must be boolean and resolve_at must be adaptation/assets/experiment/training/validation.
 Use standard verifiable type values when applicable: dataset_alignment, asset_compatibility, training_validation, or matched_control.
+For semantic/multiclass or dictionary/multiple-head outputs, also record num_classes, output_structure (tensor/tuple/dict) and output_heads (list of named semantic heads) inside execution_contract; omit only when unsupported by source, never silently force binary outputs.
+Also submit execution_contract: {version:1,input_modalities:["rgb"],auxiliary_inputs:[],dataset:"LEVIR-CD",validation_goal:"engineering"}.
+These values are examples only. Populate from the actual source; record real NIR/auxiliary inputs and the actual target dataset.
+Engineering is the default objective; ablation/reproduction require an explicitly requested protocol. Missing resources do not authorize zero-filled replacement modalities.
 Submit blockers as a list of {type,description} for issues preventing the attempt; implement requires blockers=[].
 Submit scope_notes as a list of strings for issues outside the chosen target scope. Do not turn unrelated datasets
 or experiments not yet performed into entry blockers. Never mark a runtime check closed from source inspection.
@@ -138,10 +147,11 @@ entry and public configuration, and describe its mapping to Open-CD. Identify re
 Submit decision implement/needs_evidence/defer, strings mechanism, adapter, protocol, control, and evidence array of
 {path,quote} items copied literally from files read. Do not claim execution. {{task}}"""
     prompt += advice('source_study',directory)
+    prompt += task_guidance('source_study',directory)
     write_json(directory / "source-study-prompt.json", {"template": prompt})
     agent = DefaultAgent(get_model(config=config.get("model", {})), SourceEnvironment(),
-                         **(config["agent"] | {"instance_template": prompt, "step_limit": 0, "cost_limit": 0,
-                            "wall_time_limit_seconds": 0, "output_path": directory / "source-study.traj.json"}))
+                         **(config["agent"] | {"instance_template": prompt, "step_limit": 64, "cost_limit": 3.0,
+                            "wall_time_limit_seconds": 900, "output_path": directory / "source-study.traj.json"}))
     try:
         outcome=agent.run(json.dumps({"paper": selected.paper, "repo": repo, "commit": sha, "paths": sorted(files)[:2000]}))
     finally:
@@ -152,4 +162,4 @@ Submit decision implement/needs_evidence/defer, strings mechanism, adapter, prot
         if emit:
             emit('源码研读 · 待补证据',report['reason'],style='yellow')
         return report
-    return dict(result, repo=repo, commit=sha, check_contract_version=1)
+    return dict(result, repo=repo, commit=sha, check_contract_version=1, study_contract_version=2)

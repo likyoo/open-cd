@@ -1,4 +1,5 @@
 from .experience import advice
+from .task_skills import task_guidance
 """Adapt an author's paired-image logits network using native Open-CD segmentation."""
 
 import ast
@@ -42,10 +43,7 @@ def unique_registrations(files: dict[str,str], slug: str) -> dict[str,str]:
     return result
 
 
-def generate_pair(plan: dict, checkout: Path, attempt: Path, slug: str, *, emit=None) -> dict | None:
-    from litellm import completion
-    from minisweagent.config import get_config_from_spec
-    from minisweagent.models import get_model_name
+def generate_pair(plan: dict, checkout: Path, attempt: Path, slug: str, *, emit=None, protocol_path: Path | None = None) -> dict | None:
 
     sources=json.loads((attempt/"source-excerpts.json").read_text(encoding="utf-8"))
     candidates={}
@@ -64,20 +62,32 @@ def generate_pair(plan: dict, checkout: Path, attempt: Path, slug: str, *, emit=
                 candidates[path+"@"+cls.name]=ast.get_source_segment(source,forward)[-2200:]
     if not candidates:
         return None
-    cfg=get_config_from_spec("mini.yaml").get("model",{})
     prompt="""Select only the COMPLETE paper model whose forward takes two RGB images separately or a tuple (first,second), constructor arguments are supported by the author factory,
 and returns binary-change logits or evidenced single-channel probabilities at evaluation. Exclude subblocks and baselines. Return JSON key (exact path@class, or null
 if unavailable), output_index (null for a tensor, otherwise integer index of the principal prediction according to the author test code),
-input_mode:pair or tuple, input_evidence:{path,quote} of the actual forward unpack/call, channels (1 or 2 evaluation channels), output_kind:logits or probabilities for evaluation only. Training may return a different tensor channel count consumed intact by the author_module loss; do not slice or drop training channels. spatial_protocol:null normally, or {type:pil_tile_256_to_512_gt_positive,evidence:{path,quote},label_evidence:{path,quote}} only when author explicitly resizes original 256 tiles with PIL default resize((512,512)) and binarizes resized labels >0. The evidence quote must include all three A/B/GT resize calls and label_evidence must cite GT>0. Preserve this evaluation protocol; do not silently evaluate original 256 tiles. constructor_kwargs (literal JSON object), and training_loss: {kind:cross_entropy/bce_logits/author_function/author_module, path and name for author_function, output_indices:all supervised output indices or null for tensor, output_weights:positive scalar per output, label_resize_mode:null or nearest, evidence:{path,quote}, output_weights_evidence:{path,quote}, label_resize_evidence:{path,quote}}. Cite actual trainer and training script semantics; preserve weighted multi-scale supervision, never silently train only inference output. Optionally include mean and std arrays of six finite numbers in 0..255 pixel units (first RGB then second RGB), taken from author's inference preprocessing, otherwise null. changed_logit_bias is the explicit bias added to the change logit ONLY during two-channel inference, otherwise 0. Include a short output_evidence exact quote from the author's evaluation or training code where the prediction index is consumed; do not quote the forward definition if available. Return null key if probability/logit interpretation or principal output is unclear."""
+input_mode:pair or tuple, input_evidence:{path,quote} of the actual forward unpack/call, channels (1 or 2 evaluation channels), output_kind:logits or probabilities for evaluation only. Training may return a different tensor channel count consumed intact by the author_module loss; do not slice or drop training channels. spatial_protocol:null normally, or {type:pil_tile_256_to_512_gt_positive,evidence:{path,quote},label_evidence:{path,quote}} only when author explicitly resizes original 256 tiles with PIL default resize((512,512)) and binarizes resized labels >0. The evidence quote must include all three A/B/GT resize calls and label_evidence must cite GT>0. Preserve this evaluation protocol; do not silently evaluate original 256 tiles. constructor_kwargs (literal JSON object), and training_loss: {kind:cross_entropy/bce_logits/author_function/author_module, path and name for author_function, output_indices:all supervised output indices or null for tensor, output_weights:positive scalar per output, label_resize_mode:null or nearest, evidence:{path,quote}, output_weights_evidence:{path,quote}, label_resize_evidence:{path,quote}}. For author_function also provide target_layout NHW/N1HW and target_dtype float/long with target_evidence:{path,quote} or a list of such objects from the trainer. Every quote must be a literal contiguous source substring; never insert ellipses or invented comments. Use separate references for distant dtype/reshape statements. output_weights must be a list of positive finite numbers, never null; use [1.0] only for source-evidenced unweighted single-output loss. Cite actual trainer and training script semantics; preserve weighted multi-scale supervision, never silently train only inference output. Optionally include mean and std arrays of six finite numbers in 0..255 pixel units (first RGB then second RGB), taken from author's inference preprocessing, otherwise null. changed_logit_bias is the explicit bias added to the change logit ONLY during two-channel inference, otherwise 0. Include a short output_evidence exact quote from the author's evaluation or training code where the prediction index is consumed; do not quote the forward definition if available. Return null key if probability/logit interpretation or principal output is unclear."""
     prompt += advice('candidate',attempt)
+    prompt += task_guidance('candidate',attempt)
     cues=prompt_evidence(sources,{key.split('@')[0] for key in candidates})
     from .pair_protocol import request_choice
     def request(messages):
+        from litellm import completion
+        from minisweagent.config import get_config_from_spec
+        from minisweagent.models import get_model_name
+        cfg=get_config_from_spec("mini.yaml").get("model",{})
         response=completion(model=get_model_name(config=cfg),messages=messages,
             **(cfg.get("model_kwargs",{})|{"temperature":0,"timeout":120,"response_format":{"type":"json_object"}}))
         return response.choices[0].message.content
-    choice=request_choice(request,[{"role":"system","content":prompt},
-        {"role":"user","content":json.dumps({"paper":plan["paper"],"source_plan":plan["mechanism"],"available":candidates,"entry_points":cues})}],sources,candidates,attempt)
+    if protocol_path is not None:
+        from .pair_protocol import validate_choice
+        choice = json.loads(protocol_path.read_text(encoding='utf-8'))
+        validate_choice(choice, sources, candidates)
+        write_json(attempt / 'pair-choice.json', choice)
+        write_json(attempt / 'pair-protocol-replay.json', {'path': str(protocol_path.resolve()),
+                   'sha256': hashlib.sha256(protocol_path.read_bytes()).hexdigest(), 'scope': 'validated_source_bound_protocol_only'})
+    else:
+        choice=request_choice(request,[{"role":"system","content":prompt},
+            {"role":"user","content":json.dumps({"paper":plan["paper"],"source_plan":plan["mechanism"],"available":candidates,"entry_points":cues})}],sources,candidates,attempt)
     if choice.get("key") not in candidates:
         return None
     path,cls=choice["key"].split("@")
@@ -96,21 +106,21 @@ input_mode:pair or tuple, input_evidence:{path,quote} of the actual forward unpa
         raise ValueError('Unsupported author evaluation output semantics')
     if (index is not None and type(index) is not int) or channels not in (1,2):
         raise ValueError("Invalid output binding")
-    files=modules({"class_path":path,"class_name":cls,"dataset_path":path,"dataset_class":cls},plan,sources)
-    receipts={}
-    for name,source in list(files.items()):
-        before=hashlib.sha256(source.encode()).hexdigest()
-        source=source.replace("from timm.layers import trunc_normal_","from torch.nn.init import trunc_normal_")
-        source=source.replace("from torchvision.models.utils import load_state_dict_from_url","from torch.hub import load_state_dict_from_url")
-        lines=source.splitlines(keepends=True)
-        for node in ast.walk(ast.parse(source)):
-            if isinstance(node,ast.keyword) and node.arg=="pretrained" and isinstance(node.value,ast.Constant) and node.value.value is True:
-                line=node.value.lineno-1
-                start,end=node.value.col_offset,node.value.end_col_offset
-                if lines[line][start:end]=="True":
-                    lines[line]=lines[line][:start]+"(__import__('os').environ.get('OPENCD_ENGINEERING_INIT') != 'random')"+lines[line][end:]
-        files[name]="".join(lines)
-        receipts[name]={"author_path":next(p for p,t in sources.items() if Path(p).name==name and hashlib.sha256(t.encode()).hexdigest()==before),"author_commit":plan["commit"],"original_sha256":before,"compatible_sha256":hashlib.sha256(files[name].encode()).hexdigest()}
+    from .author_dependencies import collect_dependencies, package_files
+    from .repository import fetch_source
+    from urllib.parse import quote
+    tree = fetch_source(f"https://api.github.com/repos/{plan['repo']}/git/trees/{plan['commit']}", params={'recursive': 1}, timeout=30).json()
+    if tree.get('truncated'):
+        raise ValueError('Author repository inventory is truncated; dependency closure cannot be verified')
+    available = {row['path'] for row in tree['tree'] if row['type'] == 'blob' and row.get('mode') in {'100644', '100755'}}
+    def fetch(path):
+        return fetch_source(f"https://raw.githubusercontent.com/{plan['repo']}/{plan['commit']}/{quote(path)}", timeout=30).content.decode('utf-8-sig')
+    graph = collect_dependencies(path, sources, available, fetch)
+    files, receipts = package_files(graph)
+    for receipt in receipts.values():
+        receipt['author_commit'] = plan['commit']
+    choice['source_layout_version'] = 2
+    choice['entry_module'] = 'author_model.' + path.removesuffix('.py').replace('/', '.')
     from math import isfinite
     normalization = {}
     mean,std = choice.get("mean"),choice.get("std")
@@ -126,12 +136,9 @@ input_mode:pair or tuple, input_evidence:{path,quote} of the actual forward unpa
     validate_training_spec(training_loss,sources)
     if training_loss['kind'] not in {'cross_entropy','bce_logits','author_function','author_module'}:
         raise ValueError('Unsupported native training loss')
-    if training_loss['kind']=='author_function':
-        loss_source=sources[training_loss['path']]
-        if 'F.cross_entropy(' not in loss_source or training_loss['name']!='cross_entropy':
-            raise ValueError('Native pair head requires evidenced ordinary cross entropy')
+    function_loss = training_loss['kind'] == 'author_function'
     module_loss=training_loss['kind']=='author_module'
-    if module_loss:
+    if module_loss or function_loss:
         from .official_runner import author_loss_definition
         loss_code=author_loss_definition(sources[training_loss['path']],training_loss['name'])
         files['training_loss.py']=loss_code
@@ -168,9 +175,9 @@ import torch
 import torch.nn.functional as F
 from opencd.registry import MODELS
 from opencd.models.decode_heads.identity_head import IdentityHead
-from .{Path(path).stem} import {cls}
+from .{choice['entry_module']} import {cls}
 {('from .spatial import PublishedPIL512') if spatial else ''}
-{('from .training_loss import '+training_loss['name']+' as AuthorLoss') if module_loss else ''}
+{('from .training_loss import '+training_loss['name']+' as AuthorLoss') if module_loss or function_loss else ''}
 
 
 @MODELS.register_module()
@@ -209,6 +216,10 @@ class PublishedHead(IdentityHead):
                 target = F.interpolate(target.float(),size=logits.shape[-2:],mode='nearest')
             if {module_loss!r}:
                 value = AuthorLoss().to(logits.device)(logits,target.squeeze(1).float())
+            elif {function_loss!r}:
+                target = target.squeeze(1) if {training_loss.get('target_layout')!r} == 'NHW' else target
+                target = target.float() if {training_loss.get('target_dtype')!r} == 'float' else target.long()
+                value = AuthorLoss(logits, target)
             elif {channels} == 2:
                 value = F.cross_entropy(logits,target.squeeze(1).long(),ignore_index=255)
             else:
@@ -246,13 +257,18 @@ model = dict(data_preprocessor={normalization!r}, backbone=dict(_delete_=True,ty
     dest=checkout/folder
     dest.mkdir(parents=True,exist_ok=False)
     for name,src in files.items():
-        compile(src,name,"exec")
+        if name.endswith('.py'):
+            compile(src,name,"exec")
+        (dest/name).parent.mkdir(parents=True, exist_ok=True)
         (dest/name).write_text(src,encoding="utf-8")
         if emit:
             emit("候选起草 · 已写入文件", dest / name)
     manifest={"directory":folder,"files":sorted(files),"pair_binding":choice,"adapter_digest":hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),"source_receipts":receipts,
               "mechanism":plan["mechanism"],"limitations":"Default model acceptance: same official checkpoint and equivalent inputs for pinned author and native Open-CD inference on the complete test split. Default acceptance also requires source-evidenced loss/gradient/update parity and short native training from official weights, save/resume and complete validation/test; short metrics do not establish convergence. The generated one-epoch training configuration is an engineering template, not the paper reproduction protocol. Missing official-weight evidence blocks collection; full training requires an explicit user request.",
               "source_hashes":{n:hashlib.sha256((dest/n).read_bytes()).hexdigest() for n in files}}
+    from .glue_repair import glue_contract
+    manifest['repair_contract'] = glue_contract({n:t for n,t in files.items() if n.endswith('.py')},
+        set(receipts) | ({'training_loss.py'} & set(files)))
     write_json(attempt/"candidate.json",manifest)
     write_json(attempt/"source-excerpts.json",sources)
     return manifest

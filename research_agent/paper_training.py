@@ -11,12 +11,24 @@ from .discovery import write_json
 from .paper_experiment import digest, latest_progress
 
 
+def exact_evidence(value, sources: dict, field: str, *, allow_multiple: bool = False) -> list[dict]:
+    if isinstance(value, list) and not allow_multiple:
+        raise ValueError(field + ' requires one {path,quote} object')
+    refs = value if isinstance(value, list) else [value]
+    if not refs:
+        raise ValueError(field + ' must contain at least one exact source reference')
+    for index, cite in enumerate(refs):
+        if not isinstance(cite, dict) or not isinstance(cite.get('path'), str) or not isinstance(cite.get('quote'), str):
+            raise ValueError(f'{field}[{index}] requires string path and quote')
+        if len(cite['quote'].strip()) < 12 or cite['quote'] not in sources.get(cite['path'], ''):
+            raise ValueError(f'{field}[{index}].quote is not an exact contiguous substring of {cite["path"]}; copy literal source without omitted lines or paraphrase. Use a list of separate exact references for distant statements.')
+    return refs
+
+
 def validate_training_spec(spec, sources):
     if not isinstance(spec,dict) or spec.get('kind') not in {'author_function','author_module','cross_entropy','bce_logits'}:
         raise ValueError('尚未确认作者训练损失，不能以推理通过代替训练验收。')
-    ref=spec.get('evidence',{})
-    if len(ref.get('quote','').strip())<12 or ref['quote'] not in sources.get(ref.get('path'),''):
-        raise ValueError('训练损失缺少可核对的作者源码引文。')
+    exact_evidence(spec.get('evidence'), sources, 'training_loss.evidence')
     indices=spec.get('output_indices')
     if indices is not None and (not isinstance(indices,list) or not indices or any(type(i) is not int for i in indices)):
         raise ValueError('训练监督输出索引无效。')
@@ -30,13 +42,15 @@ def validate_training_spec(spec, sources):
         raise ValueError('不支持的作者标签缩放模式。')
     for field, needed in (('output_weights_evidence', weights != [1.0]*count),
                           ('label_resize_evidence',spec.get('label_resize_mode') is not None)):
-        if needed:
-            citation=spec.get(field,{})
-            if len(citation.get('quote','').strip())<12 or citation['quote'] not in sources.get(citation.get('path'),''):
-                raise ValueError('加权或标签缩放缺少作者源码证据。')
+        if needed or spec.get(field) is not None:
+            exact_evidence(spec.get(field), sources, 'training_loss.' + field)
     if spec['kind'] in {'author_function','author_module'} and (spec.get('path') not in sources or not spec.get('name','').isidentifier()):
         raise ValueError('作者损失函数入口尚未确认。')
-    if spec['kind']=='author_module':
+    if spec['kind']=='author_function' and (spec.get('target_layout') not in {'NHW','N1HW'} or spec.get('target_dtype') not in {'float','long'}):
+        raise ValueError('Author function requires evidenced target_layout NHW/N1HW and target_dtype float/long')
+    if spec['kind']=='author_function':
+        exact_evidence(spec.get('target_evidence'), sources, 'training_loss.target_evidence', allow_multiple=True)
+    if spec['kind'] in {'author_module', 'author_function'}:
         from .official_runner import author_loss_definition
         author_loss_definition(sources[spec['path']],spec['name'])
 
@@ -63,15 +77,26 @@ def check_training_receipt(report, run, source_hashes):
     return evidence
 
 
+def verifier_for(settings: dict, candidate: dict) -> Path:
+    spec = candidate.get('pair_binding', {}).get('training_loss', {})
+    if candidate.get('pair_binding', {}).get('source_layout_version') == 2 or (spec.get('kind') == 'author_function' and spec.get('target_layout')):
+        return Path(__file__).with_name('training_verifier.py')
+    return Path(settings['entry']).resolve().with_name('verify_model_training.py')
+
+
 def reuse_training(checkout, candidate, settings, run, parity):
-    verifier=Path(settings['entry']).resolve().with_name('verify_model_training.py')
+    verifier=verifier_for(settings, candidate)
     expected={n:digest(checkout/candidate['directory']/n) for n in candidate['files']}
     receipts=[]
     for checkpoint in sorted((run.parent/'checkpoints').glob('*.json'),reverse=True):
         saved=json.loads(checkpoint.read_text(encoding='utf-8'))
+        current_inputs=digest(run.parent/'execution-inputs.json') if (run.parent/'execution-inputs.json').is_file() else None
+        if (saved.get('execution_inputs_sha256') is not None or (run.parent/'execution-environment-revision.json').exists()) and saved.get('execution_inputs_sha256') != current_inputs:
+            continue
         if saved.get('stage')=='training_completed' and saved.get('source_hashes')==expected:
             receipts.append(saved.get('evidence',{}))
     for prior in sorted(run.parent.glob('validation-*')):
+        if (run.parent/'execution-environment-revision.json').exists():continue
         saved=prior/'training-resume-result.json'
         if saved.is_file(): receipts.append(json.loads(saved.read_text(encoding='utf-8')))
     for result in receipts:
@@ -118,7 +143,7 @@ def training(plan,checkout,candidate,settings,run,parity,emit):
         validate_training_spec(manifest['protocol'].get('training_loss'),sources)
     except ValueError as error:
         return {'training_function_validation':'pending','training_function_reason':str(error)}
-    verifier=Path(settings['entry']).resolve().with_name('verify_model_training.py')
+    verifier=verifier_for(settings, candidate)
     if not verifier.is_file():
         return {'training_function_validation':'pending','training_function_reason':'缺少通用训练功能检查工具。'}
     runtime=Path(settings['runtime']).resolve(strict=True)
@@ -131,6 +156,7 @@ def training(plan,checkout,candidate,settings,run,parity,emit):
              '--config',str(config),'--checkout',str(checkout),'--runtime',str(runtime),'--root',str(root),
              '--reference-runner',str(Path(__file__).with_name('official_runner.py'))]
     env=os.environ|rt.get('env',{})|settings['env']
+    env['OPENCD_EXPERIMENT_ENTRY']=str(Path(settings['entry']).resolve(strict=True))
     env['OPENCD_DATA_ROOT']=Path(env['OPENCD_DATA_ROOT']).resolve(strict=True).as_posix()
     if rt.get('torch_home'):
         env['TORCH_HOME']=rt['torch_home']

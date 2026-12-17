@@ -47,6 +47,9 @@ def reuse_official(checkout: Path, candidate: dict, settings: dict, run: Path) -
     for path in records:
         saved=json.loads(path.read_text(encoding='utf-8'))
         if saved.get('stage')!='official_completed': continue
+        current_inputs=digest(run.parent/'execution-inputs.json') if (run.parent/'execution-inputs.json').is_file() else None
+        if (saved.get('execution_inputs_sha256') is not None or (run.parent/'execution-environment-revision.json').exists()) and saved.get('execution_inputs_sha256') != current_inputs:
+            continue
         evidence=saved.get('evidence',{})
         report_path=run/'official-parity/parity-report.json'
         manifest_path=run/'official-manifest.json'
@@ -61,7 +64,7 @@ def reuse_official(checkout: Path, candidate: dict, settings: dict, run: Path) -
             manifest=json.loads(manifest_path.read_text(encoding='utf-8'))
             if manifest['dataset']!=settings.get('dataset'): return None
             author_dir=Path(manifest['author_directory'])
-            if evidence.get('author_source_hashes')!={str(p.relative_to(author_dir)):digest(p) for p in author_dir.rglob('*.py')}:
+            if evidence.get('author_source_hashes')!={p.relative_to(author_dir).as_posix():digest(p) for p in author_dir.rglob('*') if p.is_file() and '__pycache__' not in p.parts}:
                 return None
             if manifest['author_model']!=candidate['pair_binding']['key'] or digest(Path(manifest['weight']['path']))!=manifest['weight']['sha256']:
                 return None
@@ -100,6 +103,11 @@ def official(plan, checkout, candidate, settings, run, emit):
         write_json(run/'official-stage-reuse.json',reused)
         if emit: emit('复用已验证完整官方对测',f"已复核来源、候选、runner、权重和测试数据哈希：{prior}")
         return reused
+    from .native_toolchain import ensure_native_toolchain
+    if any(Path(name).suffix.lower() in {'.cu', '.cpp', '.c', '.cuh'} for name in candidate['files']):
+        runtime_path = Path(settings['runtime']).resolve(strict=True)
+        rt = json.loads(runtime_path.read_text(encoding='utf-8'))
+        ensure_native_toolchain(candidate, runtime_path, os.environ | rt.get('env', {}) | settings.get('env', {}), run)
     try:
         manifest_path=prepare(plan,candidate,settings,run,emit)
     except MissingEvidence as error:
@@ -117,7 +125,7 @@ def official(plan, checkout, candidate, settings, run, emit):
     runner=Path(__file__).with_name("official_runner.py")
     runner_hash=digest(runner)
     author_dir=Path(manifest["author_directory"])
-    author_hashes={str(p.relative_to(author_dir)):digest(p) for p in author_dir.rglob("*.py")}
+    author_hashes={p.relative_to(author_dir).as_posix():digest(p) for p in author_dir.rglob("*") if p.is_file() and "__pycache__" not in p.parts}
     env=os.environ | runtime_settings.get("env",{}) | settings["env"]
     if runtime_settings.get("torch_home"):
         env["TORCH_HOME"]=str(Path(runtime_settings["torch_home"]).resolve())
@@ -139,7 +147,7 @@ def official(plan, checkout, candidate, settings, run, emit):
         if child.wait():
             raise RuntimeError(f"Official parity failed: {result_dir/'official-run.log'}")
     if (before!={n:digest(project/n) for n in candidate["files"]} or runner_hash!=digest(runner)
-        or author_hashes!={str(p.relative_to(author_dir)):digest(p) for p in author_dir.rglob("*.py")}):
+        or author_hashes!={p.relative_to(author_dir).as_posix():digest(p) for p in author_dir.rglob("*") if p.is_file() and "__pycache__" not in p.parts}):
         raise ValueError("Source changed during official acceptance")
     path=result_dir/"parity-report.json"
     report=json.loads(path.read_text(encoding="utf-8"))

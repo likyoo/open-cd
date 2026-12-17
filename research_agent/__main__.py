@@ -19,6 +19,8 @@ from .workspace_cli import app as workspace_app, configuration
 app = typer.Typer(help="Open-CD paper discovery, screening and single-paper integration.")
 
 
+from .benchmark import benchmark
+app.command()(benchmark)
 app.command()(audit)
 app.command()(integrate)
 app.command("review")(review_candidate)

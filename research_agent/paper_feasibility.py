@@ -1,6 +1,7 @@
 """Collect author-source evidence and judge a selected paper against the target checkout."""
 
 import json
+import os
 import re
 import io
 import shutil
@@ -124,6 +125,31 @@ def discover_repositories(paper: dict) -> dict:
         if re.fullmatch(r'https://arxiv\.org/pdf/[A-Za-z0-9./-]+', pdf_url):
             links, _ = read(pdf_url, pdf=True)
             provenance = pdf_url
+    if not links:
+        queries = [str(paper.get('paper_id', '')) + ' in:readme', '"' + paper.get('title', '') + '" in:readme']
+        title = paper.get('title', '')
+        method = title.split(':', 1)[0].strip() if ':' in title else ''
+        if os.environ.get("OPENCD_DISCOVERY_SECONDARY","1") != "0" and method and len(method.split()) <= 5:
+            queries.append('"'+method+'" change detection in:name,description,readme')
+        authors = paper.get('authors', [])
+        if os.environ.get("OPENCD_DISCOVERY_SECONDARY","1") != "0" and authors and title:
+            queries.append('"'+title.split(':', 1)[0][:80]+'" '+str(authors[0]).split()[-1]+' in:readme')
+        for query in queries:
+            if not query.strip() or query == ' in:readme':
+                continue
+            url = 'https://api.github.com/search/repositories'
+            try:
+                result = fetch_source(url, params={'q': query, 'per_page': 3}, timeout=20).json()
+                candidates = set()
+                for item in result.get('items', []):
+                    candidates |= _extract_github_repos(item.get('html_url', ''))
+                attempts.append({'url': url, 'query': query, 'status': 'read', 'links': sorted(candidates)})
+                if candidates:
+                    links = candidates
+                    provenance = url
+                    break
+            except requests.RequestException as error:
+                attempts.append({'url': url, 'status': 'network_error', 'error_type': type(error).__name__})
     return {'links': sorted(links), 'provenance': provenance, 'attempts': attempts,
             'discovery_status': discovery_status(links, attempts)}
 
